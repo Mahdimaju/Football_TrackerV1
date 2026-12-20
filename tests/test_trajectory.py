@@ -383,3 +383,229 @@ def test_save_and_load_tracks_empty_and_schema_validation(tmp_path):
     assert top_level_clean_ball_trajectory is clean_ball_trajectory
     assert top_level_save_tracks is save_tracks
     assert top_level_load_tracks is load_tracks
+
+
+def test_ball_cleaner_rejects_consecutive_false_positives_across_all_positions():
+    fps = 25.0
+    frames = np.arange(15)
+    base = np.column_stack([20.0 + frames * 0.4, np.full(15, 34.0)])
+
+    # 1. Two consecutive stationary false positives at clip start (frames 0..1)
+    xy_start = base.copy()
+    xy_start[0:2] = [95.0, 5.0]
+    c_start, m_start, s_start = clean_ball_trajectory(frames, xy_start, fps=fps)
+    assert np.all(np.isnan(c_start[0:2]))
+    assert not np.any(m_start)
+    assert np.allclose(c_start[2:], base[2:], atol=1e-6)
+    assert np.all(np.isnan(s_start[0:3]))
+    assert np.allclose(s_start[3:], 10.0, atol=1e-6)
+
+    # 2. Two consecutive false positives at frames 1..2 after valid frame 0
+    xy_after0 = base.copy()
+    xy_after0[1:3] = [95.0, 5.0]
+    c_a0, m_a0, s_a0 = clean_ball_trajectory(frames, xy_after0, fps=fps)
+    assert np.allclose(c_a0, base, atol=1e-6)
+    assert bool(m_a0[0]) is False
+    assert np.all(m_a0[1:3])
+    assert not np.any(m_a0[3:])
+    assert np.isnan(s_a0[0])
+    assert np.allclose(s_a0[1:], 10.0, atol=1e-6)
+
+    # 3. Two consecutive false positives right after a >10-frame outage
+    frames_out = np.arange(30)
+    xy_out = np.full((30, 2), np.nan, dtype=float)
+    xy_out[0:5] = np.column_stack([20.0 + np.arange(5) * 0.4, np.full(5, 34.0)])
+    xy_out[20:22] = [5.0, 5.0]  # 2 stationary false positives after 15-frame outage
+    xy_out[22:30] = np.column_stack([80.0 + np.arange(8) * 0.4, np.full(8, 50.0)])
+    c_out, m_out, s_out = clean_ball_trajectory(frames_out, xy_out, fps=fps, max_gap_frames=10)
+    assert np.allclose(c_out[0:5], xy_out[0:5], atol=1e-6)
+    assert np.all(np.isnan(c_out[5:22]))
+    assert np.allclose(c_out[22:30], xy_out[22:30], atol=1e-6)
+    assert not np.any(m_out)
+    assert np.all(np.isnan(s_out[5:23]))
+    assert np.allclose(s_out[23:30], 10.0, atol=1e-6)
+
+    # 4. Two consecutive false positives in the middle of an established trajectory
+    xy_mid = base.copy()
+    xy_mid[5:7] = [95.0, 5.0]
+    c_mid, m_mid, s_mid = clean_ball_trajectory(frames, xy_mid, fps=fps)
+    assert np.allclose(c_mid, base, atol=1e-6)
+    assert np.all(m_mid[5:7])
+    assert not np.any(m_mid[[0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14]])
+    assert np.allclose(s_mid[1:], 10.0, atol=1e-6)
+
+
+def test_ball_cleaner_preserves_valid_fast_kick_across_brief_occlusion():
+    fps = 25.0
+    frames = np.arange(15)
+    # Fast 38 m/s kick (1.52 m/frame) with a 5-frame occlusion (<= 10)
+    base = np.column_stack([15.0 + frames * 1.52, np.full(15, 34.0)])
+    xy = base.copy()
+    xy[5:10] = np.nan
+
+    cleaned, interp_mask, speed = clean_ball_trajectory(
+        frames, xy, fps=fps, max_speed_mps=40.0, max_gap_frames=10
+    )
+
+    assert np.allclose(cleaned, base, atol=1e-6)
+    assert np.all(interp_mask[5:10])
+    assert not np.any(interp_mask[:5]) and not np.any(interp_mask[10:])
+    assert np.isnan(speed[0])
+    assert np.allclose(speed[1:], 38.0, atol=1e-6)
+
+
+def test_ball_cleaner_rejects_trailing_double_outliers_with_zero_max_gap():
+    fps = 25.0
+    frames = np.arange(8)
+    base = np.column_stack([20.0 + frames * 0.4, np.full(8, 34.0)])
+
+    # Distinct trailing double outliers with max_gap_frames=0
+    xy_distinct = base.copy()
+    xy_distinct[6] = [95.0, 5.0]
+    xy_distinct[7] = [5.0, 60.0]
+    c_d, m_d, s_d = clean_ball_trajectory(frames, xy_distinct, fps=fps, max_gap_frames=0)
+    assert np.allclose(c_d[:6], base[:6], atol=1e-6)
+    assert np.all(np.isnan(c_d[6:]))
+    assert not np.any(m_d)
+    assert np.all(np.isnan(s_d[6:]))
+
+    # Stationary trailing double outliers with max_gap_frames=0
+    xy_stat = base.copy()
+    xy_stat[6] = [95.0, 5.0]
+    xy_stat[7] = [95.0, 5.0]
+    c_s, m_s, s_s = clean_ball_trajectory(frames, xy_stat, fps=fps, max_gap_frames=0)
+    assert np.allclose(c_s[:6], base[:6], atol=1e-6)
+    assert np.all(np.isnan(c_s[6:]))
+    assert not np.any(m_s)
+    assert np.all(np.isnan(s_s[6:]))
+
+    # Valid final frame consistent with last accepted frame after single spike (max_gap_frames=0)
+    xy_recover = base.copy()
+    xy_recover[6] = [95.0, 5.0]
+    c_r, m_r, s_r = clean_ball_trajectory(frames, xy_recover, fps=fps, max_gap_frames=0)
+    assert np.allclose(c_r[:6], base[:6], atol=1e-6)
+    assert np.all(np.isnan(c_r[6]))
+    assert np.allclose(c_r[7], base[7], atol=1e-6)
+    assert not np.any(m_r)
+    assert np.isnan(s_r[6]) and np.isnan(s_r[7])
+
+
+def test_ball_cleaner_validates_integer_non_boolean_monotonic_finite_frames():
+    xy5 = np.column_stack([20.0 + np.arange(5) * 0.4, np.full(5, 34.0)])
+
+    # Accidental time_s floats must be rejected
+    with pytest.raises(ValueError, match="integer frame indices"):
+        clean_ball_trajectory(np.arange(5) / 25.0, xy5, fps=25.0)
+
+    # Boolean frames must be rejected
+    with pytest.raises(ValueError, match="integer frame indices"):
+        clean_ball_trajectory(np.array([False, True]), xy5[:2], fps=25.0)
+
+    # Non-monotonic / decreasing frames must be rejected
+    with pytest.raises(ValueError, match="strictly increasing"):
+        clean_ball_trajectory(np.array([0, 2, 1, 3, 4]), xy5, fps=25.0)
+
+    # Non-finite frames must be rejected
+    with pytest.raises(ValueError, match="finite"):
+        clean_ball_trajectory(np.array([0.0, np.nan, 2.0, 3.0, 4.0]), xy5, fps=25.0)
+    with pytest.raises(ValueError, match="finite"):
+        clean_ball_trajectory(np.array([0.0, 1.0, 2.0, 3.0, np.inf]), xy5, fps=25.0)
+
+
+def test_tracks_strict_coercion_null_parquet_double_roundtrip_and_large_string(tmp_path):
+    valid_row = {
+        "frame_idx": 0,
+        "time_s": 0.0,
+        "entity_type": "ball",
+        "track_id": -1,
+        "raw_team_id": -1,
+        "x_raw": 52.5,
+        "y_raw": 34.0,
+        "px_x": 640.0,
+        "px_y": 360.0,
+        "conf": 0.85,
+        "homography_valid": True,
+        "is_interpolated": False,
+    }
+    base_df = pd.DataFrame([valid_row])
+
+    # Duplicate column names rejected
+    dup_df = pd.concat([base_df, base_df[["frame_idx"]]], axis=1)
+    with pytest.raises(ValueError, match="[Dd]uplicate"):
+        save_tracks(dup_df, tmp_path / "dup.parquet")
+
+    # Fractional float in integer column rejected
+    frac_df = base_df.copy()
+    frac_df["frame_idx"] = [1.5]
+    with pytest.raises(ValueError, match="integer"):
+        save_tracks(frac_df, tmp_path / "frac.parquet")
+
+    frac_tid_df = base_df.copy()
+    frac_tid_df["track_id"] = [2.25]
+    with pytest.raises(ValueError, match="integer"):
+        save_tracks(frac_tid_df, tmp_path / "frac_tid.parquet")
+
+    # String and numeric non-boolean values in boolean columns rejected
+    str_bool_df = base_df.copy()
+    str_bool_df["homography_valid"] = ["False"]
+    with pytest.raises(ValueError, match="boolean"):
+        save_tracks(str_bool_df, tmp_path / "str_bool.parquet")
+
+    int_bool_df = base_df.copy()
+    int_bool_df["is_interpolated"] = [1]
+    with pytest.raises(ValueError, match="boolean"):
+        save_tracks(int_bool_df, tmp_path / "int_bool.parquet")
+
+    # load_tracks rejects Parquet file containing null in a non-nullable column
+    null_pq_path = tmp_path / "null_non_nullable.parquet"
+    null_table = pa.table(
+        {
+            "frame_idx": pa.array([0, None], type=pa.int64()),
+            "time_s": pa.array([0.0, 0.04], type=pa.float64()),
+            "entity_type": pa.array(["ball", "ball"], type=pa.string()),
+            "track_id": pa.array([-1, -1], type=pa.int64()),
+            "raw_team_id": pa.array([-1, -1], type=pa.int64()),
+            "x_raw": pa.array([52.5, 53.0], type=pa.float64()),
+            "y_raw": pa.array([34.0, 34.0], type=pa.float64()),
+            "px_x": pa.array([640.0, 645.0], type=pa.float64()),
+            "px_y": pa.array([360.0, 360.0], type=pa.float64()),
+            "conf": pa.array([0.85, 0.85], type=pa.float64()),
+            "homography_valid": pa.array([True, True], type=pa.bool_()),
+            "is_interpolated": pa.array([False, False], type=pa.bool_()),
+        }
+    )
+    pq.write_table(null_table, null_pq_path)
+    with pytest.raises(ValueError, match="cannot contain NaN/null"):
+        load_tracks(null_pq_path)
+
+    # Double roundtrip (save -> load -> save -> load) preserves values, columns, and dtypes
+    p1 = save_tracks(base_df, tmp_path / "rt1.parquet")
+    df1 = load_tracks(p1)
+    p2 = save_tracks(df1, tmp_path / "rt2.parquet")
+    df2 = load_tracks(p2)
+    assert list(df2.columns) == TRACK_COLUMNS
+    pd.testing.assert_frame_equal(df1, df2)
+
+    # load_tracks cleanly reads a Parquet file storing entity_type as large_string
+    large_str_path = tmp_path / "large_str.parquet"
+    large_table = pa.table(
+        {
+            "frame_idx": pa.array([0], type=pa.int64()),
+            "time_s": pa.array([0.0], type=pa.float64()),
+            "entity_type": pa.array(["player"], type=pa.large_string()),
+            "track_id": pa.array([7], type=pa.int64()),
+            "raw_team_id": pa.array([1], type=pa.int64()),
+            "x_raw": pa.array([45.0], type=pa.float64()),
+            "y_raw": pa.array([20.0], type=pa.float64()),
+            "px_x": pa.array([500.0], type=pa.float64()),
+            "px_y": pa.array([280.0], type=pa.float64()),
+            "conf": pa.array([0.9], type=pa.float64()),
+            "homography_valid": pa.array([True], type=pa.bool_()),
+            "is_interpolated": pa.array([False], type=pa.bool_()),
+        }
+    )
+    pq.write_table(large_table, large_str_path)
+    loaded_large = load_tracks(large_str_path)
+    assert list(loaded_large.columns) == TRACK_COLUMNS
+    assert loaded_large.loc[0, "entity_type"] == "player"
+    assert pd.api.types.is_string_dtype(loaded_large["entity_type"])
