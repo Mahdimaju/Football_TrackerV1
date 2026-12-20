@@ -7,6 +7,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from PIL import Image
+
 from football_tracker import (
     AttackDirectionInference as TopLevelAttackDirectionInference,
     TeamClassifier as TopLevelTeamClassifier,
@@ -96,6 +98,8 @@ def test_team_classifier_handles_empty_malformed_tiny_and_degenerate_inputs():
     empty_crop = np.empty((0, 0, 3), dtype=np.uint8)
     bad_shape_crop = np.zeros((10, 10), dtype=np.uint8)
     nan_float_crop = np.full((20, 20, 3), np.nan, dtype=np.float32)
+    bool_crop = np.ones((20, 20, 3), dtype=bool)
+    str_crop = np.full((20, 20, 3), "a", dtype="<U1")
     tiny_crop = np.full((2, 2, 3), (20, 20, 210), dtype=np.uint8)
 
     # Validation errors
@@ -110,18 +114,30 @@ def test_team_classifier_handles_empty_malformed_tiny_and_degenerate_inputs():
     with pytest.raises(RuntimeError):
         unfitted.team_hex_colors()
 
-    # Mixed valid + malformed crops during fit and predict
+    # Mixed valid + malformed/non-numeric crops during fit and predict
     clf = TeamClassifier(method="hsv", device="cpu").fit(
-        red_crops + [empty_crop, bad_shape_crop, nan_float_crop] + blue_crops
+        red_crops + [empty_crop, bad_shape_crop, nan_float_crop, bool_crop, str_crop] + blue_crops
     )
     empty_pred = clf.predict([])
     assert empty_pred.shape == (0,) and empty_pred.dtype == np.int64
 
-    mixed_pred = clf.predict([red_crops[0], empty_crop, bad_shape_crop, nan_float_crop, tiny_crop, blue_crops[0]])
-    assert mixed_pred.shape == (6,) and mixed_pred.dtype == np.int64
+    mixed_pred = clf.predict(
+        [red_crops[0], empty_crop, bad_shape_crop, nan_float_crop, bool_crop, str_crop, tiny_crop, blue_crops[0]]
+    )
+    assert mixed_pred.shape == (8,) and mixed_pred.dtype == np.int64
     assert set(mixed_pred.tolist()).issubset({0, 1})
-    assert mixed_pred[0] != mixed_pred[5]
-    assert mixed_pred[4] == mixed_pred[0]
+    assert mixed_pred[0] != mixed_pred[7]
+    assert mixed_pred[6] == mixed_pred[0]
+
+    # Atomic fit reset: a failed re-fit must leave classifier unfitted rather than silently stale
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated extraction failure")
+
+    clf._extract_features = _boom  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated extraction failure"):
+        clf.fit(red_crops + blue_crops)
+    with pytest.raises(RuntimeError):
+        clf.predict([red_crops[0]])
 
     # < 2 valid crops and identical single-team crops must not crash
     for small_batch in ([], [empty_crop], [red_crops[0]], [red_crops[0]] * 4):
@@ -134,13 +150,28 @@ def test_team_classifier_handles_empty_malformed_tiny_and_degenerate_inputs():
         assert h1.startswith("#") and len(h1) == 7
 
 
-def test_siglip_team_classifier_lazy_imports_batches_and_separates_clusters(monkeypatch):
-    # Ensure team.py did not eagerly require torch/transformers/umap on CPU import
-    recorded = {"processor_id": None, "model_id": None, "device": None, "batch_sizes": [], "umap_fit": 0}
+def _install_fake_siglip_stack(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    umap_fit_mode: str = "ok",
+    umap_transform_mode: str = "ok",
+    require_float_cast: bool = True,
+) -> dict:
+    recorded: dict = {
+        "processor_id": None,
+        "model_id": None,
+        "device": None,
+        "batch_sizes": [],
+        "pil_sizes": [],
+        "umap_fit": 0,
+        "umap_kwargs": None,
+        "float_called": 0,
+    }
 
     class _FakeTensor:
-        def __init__(self, arr: np.ndarray) -> None:
+        def __init__(self, arr: np.ndarray, is_bf16: bool = False) -> None:
             self._arr = np.asarray(arr, dtype=np.float32)
+            self._is_bf16 = is_bf16
 
         def to(self, device: str) -> "_FakeTensor":
             recorded["device"] = device
@@ -152,7 +183,13 @@ def test_siglip_team_classifier_lazy_imports_batches_and_separates_clusters(monk
         def cpu(self) -> "_FakeTensor":
             return self
 
+        def float(self) -> "_FakeTensor":
+            recorded["float_called"] += 1
+            return _FakeTensor(self._arr, is_bf16=False)
+
         def numpy(self) -> np.ndarray:
+            if require_float_cast and self._is_bf16:
+                raise TypeError("Got unsupported ScalarType BFloat16")
             return self._arr
 
     class _FakeNoGrad:
@@ -172,12 +209,16 @@ def test_siglip_team_classifier_lazy_imports_batches_and_separates_clusters(monk
             recorded["processor_id"] = model_id
             return cls()
 
-        def __call__(self, images: list[np.ndarray], return_tensors: str = "pt") -> dict[str, _FakeTensor]:
+        def __call__(self, images: list, return_tensors: str = "pt") -> dict[str, _FakeTensor]:
             assert return_tensors == "pt"
             recorded["batch_sizes"].append(len(images))
-            # Encode mean RGB of each crop as a 4D feature tensor
-            feats = np.stack([img.mean(axis=(0, 1)) / 255.0 for img in images], axis=0)
-            return {"pixel_values": _FakeTensor(feats)}
+            feats = []
+            for img in images:
+                assert isinstance(img, Image.Image), f"Expected PIL.Image, got {type(img).__name__}"
+                recorded["pil_sizes"].append(img.size)
+                arr = np.asarray(img, dtype=np.float32)
+                feats.append(arr.mean(axis=(0, 1)) / 255.0)
+            return {"pixel_values": _FakeTensor(np.stack(feats, axis=0), is_bf16=True)}
 
     class _FakeVisionModel:
         @classmethod
@@ -203,13 +244,24 @@ def test_siglip_team_classifier_lazy_imports_batches_and_separates_clusters(monk
         def __init__(self, n_components: int = 3, random_state: int | None = None, **kwargs) -> None:
             self.n_components = n_components
             self.random_state = random_state
+            recorded["umap_kwargs"] = {"n_components": n_components, "random_state": random_state, **kwargs}
 
         def fit_transform(self, x: np.ndarray) -> np.ndarray:
             recorded["umap_fit"] += 1
-            return np.asarray(x, dtype=np.float64)[:, : self.n_components]
+            if umap_fit_mode == "raise":
+                raise RuntimeError("UMAP spectral eigsh failed")
+            out = np.asarray(x, dtype=np.float64)[:, : self.n_components].copy()
+            if umap_fit_mode == "nan":
+                out[0, 0] = np.nan
+            return out
 
         def transform(self, x: np.ndarray) -> np.ndarray:
-            return np.asarray(x, dtype=np.float64)[:, : self.n_components]
+            if umap_transform_mode == "raise":
+                raise RuntimeError("UMAP transform failed")
+            out = np.asarray(x, dtype=np.float64)[:, : self.n_components].copy()
+            if umap_transform_mode == "nan_first":
+                out[0, :] = np.nan
+            return out
 
     fake_umap = types.ModuleType("umap")
     fake_umap.UMAP = _FakeUMAP
@@ -217,9 +269,15 @@ def test_siglip_team_classifier_lazy_imports_batches_and_separates_clusters(monk
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
     monkeypatch.setitem(sys.modules, "umap", fake_umap)
+    return recorded
 
-    red_crops = [_jersey_crop((20, 20, 210)) for _ in range(5)]
-    blue_crops = [_jersey_crop((210, 40, 20)) for _ in range(5)]
+
+def test_siglip_team_classifier_lazy_imports_batches_and_separates_clusters(monkeypatch):
+    recorded = _install_fake_siglip_stack(monkeypatch)
+
+    # Distinct per-crop shades ensure n_unique >= 6 so UMAP runs
+    red_crops = [_jersey_crop((20 + i * 2, 20, 210 - i * 2)) for i in range(5)]
+    blue_crops = [_jersey_crop((210 - i * 2, 40 + i * 2, 20)) for i in range(5)]
 
     # device="cuda" should gracefully resolve to "cpu" when CUDA is unavailable
     clf = TeamClassifier(method="siglip", device="cuda", batch_size=4, random_state=42)
@@ -231,16 +289,60 @@ def test_siglip_team_classifier_lazy_imports_batches_and_separates_clusters(monk
     assert recorded["device"] == "cpu"
     assert recorded["batch_sizes"][:3] == [4, 4, 2]
     assert recorded["umap_fit"] == 1
+    assert recorded["umap_kwargs"]["transform_seed"] == 42
+    assert recorded["float_called"] > 0
     assert preds[0] == preds[1] and preds[2] == preds[3] and preds[0] != preds[2]
     hex0, hex1 = clf.team_hex_colors()
     assert hex0 != hex1 and hex0.startswith("#") and hex1.startswith("#")
 
-    # Small valid sample (n=3 < 5) skips UMAP cleanly without eigsh crash
-    small_clf = TeamClassifier(method="siglip", device="cpu", batch_size=2).fit(
-        [red_crops[0], red_crops[1], blue_crops[0]]
+    # Edge-clipped (1, 20, 3) and (3, 20, 3) crops convert safely to PIL.Image with (W, H) sizes
+    edge_red = np.full((1, 20, 3), (20, 20, 210), dtype=np.uint8)
+    edge_blue = np.full((3, 20, 3), (210, 40, 20), dtype=np.uint8)
+    edge_preds = clf.predict([edge_red, edge_blue])
+    assert edge_preds[0] == preds[0]
+    assert edge_preds[1] == preds[2]
+    assert recorded["pil_sizes"][-2:] == [(20, 1), (20, 3)]
+
+    # Duplicate crops with n_unique == 2 < 6 skip UMAP cleanly even though len(crops) == 10
+    before_umap = recorded["umap_fit"]
+    dup_clf = TeamClassifier(method="siglip", device="cpu", batch_size=5).fit(
+        [red_crops[0]] * 5 + [blue_crops[0]] * 5
     )
-    small_preds = small_clf.predict([red_crops[0], blue_crops[0]])
-    assert small_preds[0] != small_preds[1]
+    assert recorded["umap_fit"] == before_umap
+    dup_preds = dup_clf.predict([red_crops[0], blue_crops[0]])
+    assert dup_preds[0] != dup_preds[1]
+
+
+def test_siglip_umap_fallbacks_on_fit_error_nan_and_transform_failure(monkeypatch):
+    red_crops = [_jersey_crop((20 + i * 2, 20, 210 - i * 2)) for i in range(4)]
+    blue_crops = [_jersey_crop((210 - i * 2, 40 + i * 2, 20)) for i in range(4)]
+    all_crops = red_crops + blue_crops
+
+    # 1. UMAP fit_transform raising exception falls back cleanly to raw features
+    _install_fake_siglip_stack(monkeypatch, umap_fit_mode="raise")
+    clf_err = TeamClassifier(method="siglip", device="cpu", random_state=42).fit(all_crops)
+    preds_err = clf_err.predict([red_crops[0], blue_crops[0]])
+    assert preds_err[0] != preds_err[1]
+
+    # 2. UMAP fit_transform returning NaN falls back cleanly to raw features
+    _install_fake_siglip_stack(monkeypatch, umap_fit_mode="nan")
+    clf_fit_nan = TeamClassifier(method="siglip", device="cpu", random_state=42).fit(all_crops)
+    preds_fit_nan = clf_fit_nan.predict([red_crops[0], blue_crops[0]])
+    assert preds_fit_nan[0] != preds_fit_nan[1]
+
+    # 3. UMAP transform returning NaN on row 0 falls back to canonical _raw_centroids for that row
+    _install_fake_siglip_stack(monkeypatch, umap_fit_mode="ok", umap_transform_mode="nan_first")
+    clf_tr_nan = TeamClassifier(method="siglip", device="cpu", random_state=42).fit(all_crops)
+    preds_tr_nan = clf_tr_nan.predict([red_crops[0], red_crops[1], blue_crops[0]])
+    assert preds_tr_nan[0] == preds_tr_nan[1]
+    assert preds_tr_nan[0] != preds_tr_nan[2]
+
+    # 4. UMAP transform raising exception falls back to canonical _raw_centroids for all rows
+    _install_fake_siglip_stack(monkeypatch, umap_fit_mode="ok", umap_transform_mode="raise")
+    clf_tr_err = TeamClassifier(method="siglip", device="cpu", random_state=42).fit(all_crops)
+    preds_tr_err = clf_tr_err.predict([red_crops[0], blue_crops[0]])
+    assert preds_tr_err[0] == preds_tr_nan[0]
+    assert preds_tr_err[1] == preds_tr_nan[2]
 
 
 def test_infer_attack_direction_high_confidence_from_gk_and_backline():
@@ -409,12 +511,14 @@ def test_infer_attack_direction_ignores_invalid_homography_single_team_and_empty
     assert res_dup.direction_confidence == "low"
     assert res_dup.direction_reason == "midfield_heuristic"
 
-    # Ambiguous overlapping backlines (< 2m margin) despite valid GK -> falls back to low confidence
+    # Ambiguous overlapping backlines (< 2m margin) despite valid GK and >=2 players/team -> low confidence
     ambig_rows = []
     for f in range(6):
         ambig_rows.append({"frame_idx": f, "entity_type": "goalkeeper", "raw_team_id": -1, "x_raw": 6.0, "y_raw": 34.0, "homography_valid": True})
-        ambig_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 0, "x_raw": 20.0, "y_raw": 30.0, "homography_valid": True})
-        ambig_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 1, "x_raw": 20.5, "y_raw": 38.0, "homography_valid": True})
+        for x in (20.0, 30.0):
+            ambig_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 0, "x_raw": x, "y_raw": 30.0, "homography_valid": True})
+        for x in (20.5, 30.5):
+            ambig_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 1, "x_raw": x, "y_raw": 38.0, "homography_valid": True})
     res_ambig = infer_clip_attack_direction(pd.DataFrame(ambig_rows), min_gk_frames=5)
     assert res_ambig.direction_confidence == "low"
     assert res_ambig.direction_reason == "midfield_heuristic"
@@ -424,6 +528,96 @@ def test_infer_attack_direction_ignores_invalid_homography_single_team_and_empty
     assert res_empty.direction_confidence == "low"
     assert res_empty.direction_reason == "midfield_heuristic"
     assert res_empty.team_0_attack_dir in {"left_to_right", "right_to_left"}
+
+
+def test_infer_attack_direction_single_gk_downgrades_1v1_and_high_press_contradiction():
+    # 1v1 breakaway near left goal (only 1 outfield player per team) must NOT emit high confidence
+    breakaway_rows = []
+    for f in range(6):
+        breakaway_rows.append({"frame_idx": f, "entity_type": "goalkeeper", "raw_team_id": -1, "x_raw": 6.0, "y_raw": 34.0, "homography_valid": True})
+        breakaway_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 0, "x_raw": 14.0, "y_raw": 34.0, "homography_valid": True})
+        breakaway_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 1, "x_raw": 22.0, "y_raw": 34.0, "homography_valid": True})
+    res_1v1 = infer_clip_attack_direction(pd.DataFrame(breakaway_rows), min_gk_frames=5)
+    assert res_1v1.direction_confidence == "low"
+    assert res_1v1.direction_reason == "midfield_heuristic"
+
+    # High-press / corner near left goal: Team 0 has deep outlier (p15 closer to 0) but higher center-of-mass -> contradicts -> low
+    left_contra_rows = []
+    for f in range(6):
+        left_contra_rows.append({"frame_idx": f, "entity_type": "goalkeeper", "raw_team_id": -1, "x_raw": 6.0, "y_raw": 34.0, "homography_valid": True})
+        for x in (4.0, 6.0, 58.0, 64.0):  # p15=4.9, mean=33.0
+            left_contra_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 0, "x_raw": x, "y_raw": 30.0, "homography_valid": True})
+        for x in (14.0, 16.0, 18.0, 22.0):  # p15=14.9, mean=17.5
+            left_contra_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 1, "x_raw": x, "y_raw": 38.0, "homography_valid": True})
+    res_lc = infer_clip_attack_direction(pd.DataFrame(left_contra_rows), min_gk_frames=5)
+    assert res_lc.direction_confidence == "low"
+    assert res_lc.direction_reason == "midfield_heuristic"
+
+    # Symmetric contradiction near right goal -> low
+    right_contra_rows = []
+    for f in range(6):
+        right_contra_rows.append({"frame_idx": f, "entity_type": "goalkeeper", "raw_team_id": -1, "x_raw": 99.0, "y_raw": 34.0, "homography_valid": True})
+        for x in (40.0, 46.0, 99.0, 101.0):  # p85=100.1, mean=71.5
+            right_contra_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 0, "x_raw": x, "y_raw": 30.0, "homography_valid": True})
+        for x in (82.0, 86.0, 88.0, 90.0):  # p85=89.1, mean=86.5
+            right_contra_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 1, "x_raw": x, "y_raw": 38.0, "homography_valid": True})
+    res_rc = infer_clip_attack_direction(pd.DataFrame(right_contra_rows), min_gk_frames=5)
+    assert res_rc.direction_confidence == "low"
+    assert res_rc.direction_reason == "midfield_heuristic"
+
+
+def test_infer_and_assign_handle_missing_optional_cols_partial_nan_y_and_nullable_pandas_na():
+    # infer_clip_attack_direction without y_raw column (ball proximity uses 1D x fallback)
+    no_y_rows = []
+    for f in range(10):
+        no_y_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 0, "x_raw": 52.5 + f * 0.4, "homography_valid": True})
+        no_y_rows.append({"frame_idx": f, "entity_type": "player", "raw_team_id": 1, "x_raw": 52.5 + f * 0.4 + 20.0, "homography_valid": True})
+        no_y_rows.append({"frame_idx": f, "entity_type": "ball", "raw_team_id": -1, "x_raw": 53.0 + f * 0.4, "homography_valid": True})
+    res_no_y = infer_clip_attack_direction(pd.DataFrame(no_y_rows), min_gk_frames=5)
+    assert res_no_y.direction_confidence == "low"
+    assert res_no_y.team_0_attack_dir == "left_to_right"
+
+    # infer_clip_attack_direction with partial NaN in y_raw
+    partial_nan_y = pd.DataFrame(no_y_rows)
+    partial_nan_y["y_raw"] = [34.0 if i % 2 == 0 else np.nan for i in range(len(partial_nan_y))]
+    res_nan_y = infer_clip_attack_direction(partial_nan_y, min_gk_frames=5)
+    assert res_nan_y.direction_confidence == "low"
+    assert res_nan_y.team_0_attack_dir == "left_to_right"
+
+    # Nullable pandas boolean / string / Int64 dtypes with pd.NA must not crash
+    nullable_df = pd.DataFrame(
+        {
+            "frame_idx": pd.Series([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5], dtype="Int64"),
+            "entity_type": pd.Series(
+                ["goalkeeper", "player", "player"] * 5 + [pd.NA],
+                dtype="string",
+            ),
+            "raw_team_id": pd.Series(
+                [-1, 0, 1] * 5 + [pd.NA],
+                dtype="Int64",
+            ),
+            "x_raw": [6.0, 20.0, 70.0] * 5 + [50.0],
+            "homography_valid": pd.Series([True] * 15 + [pd.NA], dtype="boolean"),
+        }
+    )
+    res_null = infer_clip_attack_direction(nullable_df, min_gk_frames=5)
+    assert res_null.direction_confidence == "low"  # 1 player/team -> midfield fallback
+    assert res_null.team_0_attack_dir == "left_to_right"
+
+    assigned_null = assign_goalkeeper_teams(nullable_df, "left_to_right")
+    gk_mask = (assigned_null["entity_type"] == "goalkeeper").to_numpy(dtype=bool, na_value=False)
+    assert (assigned_null.loc[gk_mask, "raw_team_id"] == 0).all()
+
+    # assign_goalkeeper_teams without homography_valid column
+    no_h_df = pd.DataFrame(
+        {
+            "entity_type": pd.Series(["goalkeeper", "goalkeeper", "goalkeeper", pd.NA], dtype="string"),
+            "raw_team_id": pd.Series([-1, -1, -1, -1], dtype="int64"),
+            "x_raw": [10.0, 90.0, 50.0, 10.0],
+        }
+    )
+    no_h_out = assign_goalkeeper_teams(no_h_df, "left_to_right")
+    assert no_h_out["raw_team_id"].tolist() == [0, 1, -1, -1]
 
 
 def test_assign_goalkeeper_teams_goal_zones_midfield_nan_invalid_and_exports():

@@ -49,6 +49,11 @@ def _is_valid_crop(crop: Any) -> bool:
         and crop.shape[2] == 3
     ):
         return False
+    if not (
+        (np.issubdtype(crop.dtype, np.integer) or np.issubdtype(crop.dtype, np.floating))
+        and crop.dtype != np.bool_
+    ):
+        return False
     if np.issubdtype(crop.dtype, np.floating) and not np.all(np.isfinite(crop)):
         return False
     return True
@@ -159,6 +164,7 @@ class TeamClassifier:
         self._degenerate: bool = False
         self._kmeans: KMeans | None = None
         self._umap_reducer: Any = None
+        self._raw_centroids: np.ndarray | None = None
         self._label_map: np.ndarray = np.array([0, 1], dtype=np.int64)
         self._hex_colors: tuple[str, str] = _FALLBACK_HEX_PAIR
 
@@ -185,19 +191,23 @@ class TeamClassifier:
     def _embed_siglip(self, valid_crops: list[np.ndarray]) -> np.ndarray:
         self._ensure_siglip_loaded()
         import torch
+        from PIL import Image
 
         embeddings: list[np.ndarray] = []
         for start in range(0, len(valid_crops), self.batch_size):
             batch_bgr = valid_crops[start : start + self.batch_size]
-            batch_rgb = [cv2.cvtColor(_as_uint8_bgr(c), cv2.COLOR_BGR2RGB) for c in batch_bgr]
-            inputs = self._siglip_processor(images=batch_rgb, return_tensors="pt")
+            batch_pil = [
+                Image.fromarray(cv2.cvtColor(_as_uint8_bgr(c), cv2.COLOR_BGR2RGB))
+                for c in batch_bgr
+            ]
+            inputs = self._siglip_processor(images=batch_pil, return_tensors="pt")
             inputs = {k: v.to(self._resolved_device) for k, v in inputs.items()}
             with torch.no_grad():
                 outputs = self._siglip_model(**inputs)
                 pooled = getattr(outputs, "pooler_output", None)
                 if pooled is None:
                     pooled = outputs.last_hidden_state.mean(dim=1)
-                batch_np = np.asarray(pooled.detach().cpu().numpy(), dtype=np.float64)
+                batch_np = np.asarray(pooled.detach().cpu().float().numpy(), dtype=np.float64)
                 if batch_np.ndim == 1:
                     batch_np = batch_np[None, :]
             embeddings.append(batch_np)
@@ -220,12 +230,22 @@ class TeamClassifier:
         crop_rgbs = np.vstack([_crop_median_rgb(c) for c in valid_crops]) if compute_rgb else None
         return embeddings, crop_rgbs
 
+    def _predict_nearest_raw_centroid(self, features: np.ndarray) -> np.ndarray:
+        assert self._raw_centroids is not None
+        diffs = features[:, None, :] - self._raw_centroids[None, :, :]
+        dists_sq = np.sum(diffs * diffs, axis=2)
+        return np.argmin(dists_sq, axis=1).astype(np.int64)
+
     def fit(self, crops_bgr: list[np.ndarray]) -> TeamClassifier:
         """Fit the 2-cluster team classifier on outfield player BGR crops."""
-        valid_crops = [c for c in crops_bgr if _is_valid_crop(c)]
+        self._is_fitted = False
+        self._degenerate = False
         self._umap_reducer = None
         self._kmeans = None
+        self._raw_centroids = None
         self._label_map = np.array([0, 1], dtype=np.int64)
+
+        valid_crops = [c for c in crops_bgr if _is_valid_crop(c)]
 
         if len(valid_crops) == 0:
             self._degenerate = True
@@ -242,7 +262,8 @@ class TeamClassifier:
         features, crop_rgbs = self._extract_features(valid_crops, compute_rgb=True)
         assert crop_rgbs is not None
 
-        if np.unique(np.round(features, decimals=8), axis=0).shape[0] < 2:
+        n_unique = int(np.unique(np.round(features, decimals=8), axis=0).shape[0])
+        if n_unique < 2:
             self._degenerate = True
             med_rgb = np.median(crop_rgbs, axis=0)
             self._hex_colors = (_rgb_to_hex(med_rgb), _SINGLE_CLUSTER_SECOND_HEX)
@@ -250,24 +271,33 @@ class TeamClassifier:
             return self
 
         cluster_inputs = features
-        if self.method == "siglip" and len(valid_crops) >= 5:
+        if self.method == "siglip" and n_unique >= 6:
             import umap
 
-            n_components = min(3, features.shape[1], len(valid_crops) - 2)
-            n_neighbors = min(15, len(valid_crops) - 1)
-            self._umap_reducer = umap.UMAP(
-                n_components=n_components,
-                n_neighbors=n_neighbors,
-                random_state=self.random_state,
-            )
-            cluster_inputs = np.asarray(self._umap_reducer.fit_transform(features), dtype=np.float64)
-
-        if np.unique(np.round(cluster_inputs, decimals=8), axis=0).shape[0] < 2:
-            self._degenerate = True
-            med_rgb = np.median(crop_rgbs, axis=0)
-            self._hex_colors = (_rgb_to_hex(med_rgb), _SINGLE_CLUSTER_SECOND_HEX)
-            self._is_fitted = True
-            return self
+            n_components = min(3, features.shape[1], n_unique - 2)
+            n_neighbors = min(15, n_unique - 1)
+            try:
+                reducer = umap.UMAP(
+                    n_components=n_components,
+                    n_neighbors=n_neighbors,
+                    random_state=self.random_state,
+                    transform_seed=self.random_state,
+                )
+                reduced = np.asarray(reducer.fit_transform(features), dtype=np.float64)
+                if (
+                    reduced.ndim == 2
+                    and reduced.shape[0] == features.shape[0]
+                    and np.all(np.isfinite(reduced))
+                    and int(np.unique(np.round(reduced, decimals=8), axis=0).shape[0]) >= 2
+                ):
+                    self._umap_reducer = reducer
+                    cluster_inputs = reduced
+                else:
+                    self._umap_reducer = None
+                    cluster_inputs = features
+            except Exception:
+                self._umap_reducer = None
+                cluster_inputs = features
 
         kmeans = KMeans(n_clusters=2, n_init="auto", random_state=self.random_state)
         raw_labels = kmeans.fit_predict(cluster_inputs)
@@ -290,6 +320,13 @@ class TeamClassifier:
         self._label_map = np.empty(2, dtype=np.int64)
         self._label_map[canonical_order[0]] = 0
         self._label_map[canonical_order[1]] = 1
+        mapped_labels = self._label_map[raw_labels]
+        self._raw_centroids = np.vstack(
+            [
+                np.mean(features[mapped_labels == 0], axis=0),
+                np.mean(features[mapped_labels == 1], axis=0),
+            ]
+        )
         self._hex_colors = (
             _rgb_to_hex(raw_rgbs[canonical_order[0]]),
             _rgb_to_hex(raw_rgbs[canonical_order[1]]),
@@ -318,13 +355,32 @@ class TeamClassifier:
 
         valid_crops = [crops_bgr[idx] for idx in valid_indices]
         features, _ = self._extract_features(valid_crops, compute_rgb=False)
-        cluster_inputs = (
-            np.asarray(self._umap_reducer.transform(features), dtype=np.float64)
-            if self._umap_reducer is not None
-            else features
-        )
-        raw_preds = self._kmeans.predict(cluster_inputs)
-        preds[valid_indices] = self._label_map[raw_preds]
+        valid_preds = np.empty(len(valid_indices), dtype=np.int64)
+
+        if self._umap_reducer is not None:
+            cluster_inputs: np.ndarray | None = None
+            try:
+                transformed = np.asarray(self._umap_reducer.transform(features), dtype=np.float64)
+                if transformed.ndim == 2 and transformed.shape[0] == len(valid_indices):
+                    cluster_inputs = transformed
+                    finite_mask = np.all(np.isfinite(transformed), axis=1)
+                else:
+                    finite_mask = np.zeros(len(valid_indices), dtype=bool)
+            except Exception:
+                finite_mask = np.zeros(len(valid_indices), dtype=bool)
+
+            if cluster_inputs is not None and np.any(finite_mask):
+                raw_preds = self._kmeans.predict(cluster_inputs[finite_mask])
+                valid_preds[finite_mask] = self._label_map[raw_preds]
+
+            if not np.all(finite_mask):
+                non_finite_mask = ~finite_mask
+                valid_preds[non_finite_mask] = self._predict_nearest_raw_centroid(features[non_finite_mask])
+        else:
+            raw_preds = self._kmeans.predict(features)
+            valid_preds = self._label_map[raw_preds]
+
+        preds[valid_indices] = valid_preds
         return preds
 
     def team_hex_colors(self) -> tuple[str, str]:
@@ -345,8 +401,8 @@ class AttackDirectionInference:
 
 def _valid_homography_mask(series: pd.Series) -> np.ndarray:
     if pd.api.types.is_bool_dtype(series.dtype):
-        return series.to_numpy(dtype=bool)
-    return series.isin([True, np.bool_(True)]).to_numpy(dtype=bool)
+        return series.to_numpy(dtype=bool, na_value=False)
+    return series.isin([True, np.bool_(True)]).to_numpy(dtype=bool, na_value=False)
 
 
 def _compute_shared_frame_stats(
@@ -358,21 +414,23 @@ def _compute_shared_frame_stats(
     mean_diffs: list[float] = []
 
     for _, frame_df in outfield.groupby("frame_idx", sort=False):
-        teams = frame_df["raw_team_id"].to_numpy()
+        teams = frame_df["raw_team_id"].to_numpy(dtype=np.int64)
         xs = frame_df["_x"].to_numpy(dtype=np.float64)
         x0 = xs[teams == 0]
         x1 = xs[teams == 1]
         if x0.size == 0 or x1.size == 0:
             continue
-        p15_0, p85_0 = np.percentile(x0, [15.0, 85.0])
-        p15_1, p85_1 = np.percentile(x1, [15.0, 85.0])
-        left_margins.append(float(p15_1 - p15_0))
-        right_margins.append(float(p85_1 - p85_0))
         mean_diffs.append(float(np.mean(x1) - np.mean(x0)))
+        if x0.size >= 2 and x1.size >= 2:
+            p15_0, p85_0 = np.percentile(x0, [15.0, 85.0])
+            p15_1, p85_1 = np.percentile(x1, [15.0, 85.0])
+            left_margins.append(float(p15_1 - p15_0))
+            right_margins.append(float(p85_1 - p85_0))
 
-    if not left_margins:
-        return None, None, None
-    return float(np.mean(left_margins)), float(np.mean(right_margins)), float(np.mean(mean_diffs))
+    left_mean = float(np.mean(left_margins)) if left_margins else None
+    right_mean = float(np.mean(right_margins)) if right_margins else None
+    mean_diff = float(np.mean(mean_diffs)) if mean_diffs else None
+    return left_mean, right_mean, mean_diff
 
 
 def _vote_from_margin(margin: float | None, min_margin_m: float = _MIN_BACKLINE_MARGIN_M) -> str | None:
@@ -383,7 +441,8 @@ def _vote_from_margin(margin: float | None, min_margin_m: float = _MIN_BACKLINE_
 
 def _compute_ball_progression_cue(valid: pd.DataFrame, outfield: pd.DataFrame) -> float:
     """Compute signed ball x-progression while within proximity of Team 0 vs Team 1."""
-    ball = valid[valid["entity_type"] == "ball"]
+    ball_mask = (valid["entity_type"] == "ball").to_numpy(dtype=bool, na_value=False)
+    ball = valid.loc[ball_mask]
     if len(ball) < 2 or len(outfield) == 0:
         return 0.0
 
@@ -475,8 +534,11 @@ def infer_clip_attack_direction(
     if "y_raw" in valid.columns:
         valid["_y"] = pd.to_numeric(valid["y_raw"], errors="coerce").to_numpy(dtype=np.float64)
 
-    outfield = valid[(valid["entity_type"] == "player") & (valid["raw_team_id"].isin([0, 1]))]
-    gks = valid[valid["entity_type"] == "goalkeeper"]
+    is_player = (valid["entity_type"] == "player").to_numpy(dtype=bool, na_value=False)
+    is_team01 = valid["raw_team_id"].isin([0, 1]).to_numpy(dtype=bool, na_value=False)
+    outfield = valid.loc[is_player & is_team01]
+    is_gk = (valid["entity_type"] == "goalkeeper").to_numpy(dtype=bool, na_value=False)
+    gks = valid.loc[is_gk]
 
     left_end_x = min(_GK_INFER_END_ZONE_M, pitch_length_m * 0.5)
     right_end_x = max(pitch_length_m - _GK_INFER_END_ZONE_M, pitch_length_m * 0.5)
@@ -496,11 +558,13 @@ def infer_clip_attack_direction(
             return AttackDirectionInference(left_vote, "high", "gk_and_backline")
     elif has_left_gk:
         left_vote = _vote_from_margin(left_margin)
-        if left_vote is not None:
+        mean_vote = _vote_from_margin(shared_mean_diff)
+        if left_vote is not None and (mean_vote is None or mean_vote == left_vote):
             return AttackDirectionInference(left_vote, "high", "gk_and_backline")
     elif has_right_gk:
         right_vote = _vote_from_margin(right_margin)
-        if right_vote is not None:
+        mean_vote = _vote_from_margin(shared_mean_diff)
+        if right_vote is not None and (mean_vote is None or mean_vote == right_vote):
             return AttackDirectionInference(right_vote, "high", "gk_and_backline")
 
     # Fallback: midfield heuristic combining outfield mean-x ordering + ball proximity progression
@@ -544,7 +608,7 @@ def assign_goalkeeper_teams(
     if missing:
         raise ValueError(f"Missing required track columns for goalkeeper assignment: {missing}")
 
-    is_gk = (result["entity_type"] == "goalkeeper").to_numpy(dtype=bool)
+    is_gk = (result["entity_type"] == "goalkeeper").to_numpy(dtype=bool, na_value=False)
     if not np.any(is_gk):
         return result
 
