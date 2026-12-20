@@ -399,3 +399,180 @@ def test_matplotlib_backend_not_forced() -> None:
     backend_before = matplotlib.get_backend()
     _ = plot_event_vector_map(_make_sample_events())
     assert matplotlib.get_backend() == backend_before
+
+
+def test_rose_plots_nullable_metrics_uppercase_low_sample_and_unknown_band() -> None:
+    df = _make_sample_events("Team A")
+
+    zsum = pd.DataFrame(
+        [
+            {
+                "zone_id": "Z_C1_R1",
+                "zone_col": 1,
+                "zone_row": 1,
+                "n_events": 5,
+                "resultant_length_r": pd.NA,
+                "shot_share_pct": None,
+                "dominant_direction": pd.NA,
+                "reliability_flag": "LOW_SAMPLE",
+            }
+        ]
+    )
+    zfig = plot_zone_rose_grid(df, zsum, top_k=1, preset="6x3")
+    zax = [ax for ax in zfig.axes if ax.name == "polar"][0]
+    assert "[low_sample]" in zax.get_title()
+    assert "R=-" in zax.get_title()
+    assert "Shot=-" in zax.get_title()
+
+    dsum = pd.DataFrame(
+        [
+            {
+                "distance_band": "50m+",
+                "n_events": 5,
+                "resultant_length_r": None,
+                "shot_share_pct": pd.NA,
+                "dominant_direction": None,
+                "reliability_flag": "LOW_SAMPLE",
+            }
+        ]
+    )
+    dfig = plot_distance_band_roses(df, dsum)
+    dax = [ax for ax in dfig.axes if ax.name == "polar"][-1]
+    assert "[low_sample]" in dax.get_title()
+    assert "R=-" in dax.get_title()
+    assert "Shot=-" in dax.get_title()
+
+    unknown_dsum = pd.DataFrame([{"distance_band": "999m+", "n_events": 3}])
+    unk_fig = plot_distance_band_roses(df, unknown_dsum)
+    assert [ax for ax in unk_fig.axes if ax.name == "polar"] == []
+    assert "Belum ada event yang memenuhi filter" in " ".join(t.get_text() for t in unk_fig.axes[0].texts)
+
+
+def test_rose_plots_reject_multi_team_mismatch_and_missing_columns() -> None:
+    df_a = _make_sample_events("Team A")
+    df_b = _make_sample_events("Team B")
+    df_two = pd.concat([df_a, df_b], ignore_index=True)
+
+    zsum_a = summarize_by_zone(df_a, preset="6x3", group_by_team=True)
+    dsum_a = summarize_by_distance_band(df_a, group_by_team=True)
+
+    # Multi-team normalized_df rejected
+    with pytest.raises(ValueError, match="team_label"):
+        plot_zone_rose_grid(df_two, zsum_a, preset="6x3")
+    with pytest.raises(ValueError, match="team_label"):
+        plot_distance_band_roses(df_two, dsum_a)
+
+    # Mismatched single team_label rejected
+    with pytest.raises(ValueError, match="team_label"):
+        plot_zone_rose_grid(df_b, zsum_a, preset="6x3")
+    with pytest.raises(ValueError, match="team_label"):
+        plot_distance_band_roses(df_b, dsum_a)
+
+    # Missing required summary columns raise ValueError, not KeyError
+    with pytest.raises(ValueError, match="Missing required columns"):
+        plot_zone_rose_grid(df_a, pd.DataFrame([{"foo": 1}]))
+    with pytest.raises(ValueError, match="Missing required columns"):
+        plot_distance_band_roses(df_a, pd.DataFrame([{"foo": 1}]))
+
+
+def test_zone_consistency_map_out_of_bounds_and_arrow_orientation() -> None:
+    df = _make_sample_events()
+    zsum_6x3 = summarize_by_zone(df, preset="6x3", min_events=5)
+    # Z_C4_R1 has zone_col=4, out of bounds for preset="3x3"
+    with pytest.raises(ValueError, match="out of bounds"):
+        plot_zone_consistency_map(zsum_6x3, preset="3x3")
+
+    # Verify arrow orientation: +90 deg points UP (dy < 0), 0 deg points RIGHT (dx > 0)
+    orient_df = pd.DataFrame(
+        [
+            {
+                "zone_col": 0,
+                "zone_row": 1,
+                "n_events": 10,
+                "resultant_length_r": 1.0,
+                "mean_angle_deg": 90.0,
+                "reliability_flag": "reliable",
+            },
+            {
+                "zone_col": 2,
+                "zone_row": 1,
+                "n_events": 10,
+                "resultant_length_r": 1.0,
+                "mean_angle_deg": 0.0,
+                "reliability_flag": "reliable",
+            },
+        ]
+    )
+    fig = plot_zone_consistency_map(orient_df, preset="3x3")
+    arrows = [t for t in fig.axes[0].texts if hasattr(t, "xyann")]
+    assert len(arrows) == 2
+    # First arrow (+90 deg): dy = xy[1] - xyann[1] < 0, dx ~= 0
+    up_arrow, right_arrow = arrows[0], arrows[1]
+    assert up_arrow.xy[1] - up_arrow.xyann[1] < 0.0
+    assert abs(up_arrow.xy[0] - up_arrow.xyann[0]) < 1e-6
+    # Second arrow (0 deg): dx = xy[0] - xyann[0] > 0, dy ~= 0
+    assert right_arrow.xy[0] - right_arrow.xyann[0] > 0.0
+    assert abs(right_arrow.xy[1] - right_arrow.xyann[1]) < 1e-6
+
+
+def test_annotate_qa_frame_radar_filtering_origin_and_trail_breaks() -> None:
+    frame = np.full((360, 640, 3), 60, dtype=np.uint8)
+    # Match radar geometry for 640x360 frame and standard 105x68 pitch.
+    x0, y0, radar_w, radar_h = 230, 235, 179, 116
+    baseline = annotate_qa_frame(frame, pd.DataFrame(), [], active_event_label=None)
+
+    # Invalid homography_valid values (False and pd.NA) must NOT be plotted on radar
+    invalid_tracks = pd.DataFrame(
+        {
+            "entity_type": pd.Series(["player", "player"], dtype="string"),
+            "track_id": pd.Series([1, 2], dtype="Int64"),
+            "raw_team_id": pd.Series([0, 1], dtype="Int64"),
+            "px_x": [np.nan, np.nan],
+            "px_y": [np.nan, np.nan],
+            "x_raw": [52.5, 25.0],
+            "y_raw": [34.0, 15.0],
+            "homography_valid": pd.Series([False, pd.NA], dtype="boolean"),
+        }
+    )
+    out_invalid = annotate_qa_frame(frame, invalid_tracks, [], active_event_label=None)
+    assert np.array_equal(
+        out_invalid[y0 : y0 + radar_h, x0 : x0 + radar_w],
+        baseline[y0 : y0 + radar_h, x0 : x0 + radar_w],
+    )
+
+    # Valid (0, 0) maps to radar top-left corner (x0, y0)
+    origin_track = pd.DataFrame(
+        {
+            "entity_type": pd.Series(["player"], dtype="string"),
+            "track_id": pd.Series([5], dtype="Int64"),
+            "raw_team_id": pd.Series([0], dtype="Int64"),
+            "px_x": [np.nan],
+            "px_y": [np.nan],
+            "x_raw": [0.0],
+            "y_raw": [0.0],
+            "homography_valid": pd.Series([True], dtype="boolean"),
+        }
+    )
+    out_origin = annotate_qa_frame(frame, origin_track, [], active_event_label=None)
+    assert not np.array_equal(out_origin[y0, x0], baseline[y0, x0])
+    # Bottom-right corner of radar should remain unchanged
+    assert np.array_equal(
+        out_origin[y0 + radar_h - 3, x0 + radar_w - 3],
+        baseline[y0 + radar_h - 3, x0 + radar_w - 3],
+    )
+
+    # Trail breaks across NaN and Inf without bridging the gap
+    trail = [
+        (100.0, 100.0),
+        (140.0, 100.0),
+        (np.nan, 100.0),
+        (220.0, 100.0),
+        (float("inf"), 100.0),
+        (300.0, 100.0),
+        (340.0, 100.0),
+    ]
+    out_trail = annotate_qa_frame(frame, pd.DataFrame(), trail, active_event_label=None)
+    assert not np.array_equal(out_trail[100, 120], frame[100, 120])
+    assert not np.array_equal(out_trail[100, 320], frame[100, 320])
+    assert np.array_equal(out_trail[100, 180], frame[100, 180])
+    assert np.array_equal(out_trail[100, 260], frame[100, 260])

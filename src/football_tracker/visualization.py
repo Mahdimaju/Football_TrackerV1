@@ -168,28 +168,48 @@ def _draw_zone_grid_lines(ax: Axes, preset: str, pitch: PitchGeometry) -> None:
         )
 
 
-def _single_team_label(df: pd.DataFrame) -> str | None:
+def _unique_team_labels(df: pd.DataFrame) -> list[str]:
     if "team_label" not in df.columns or df.empty:
-        return None
-    cleaned = [str(v).strip() for v in df["team_label"].dropna().tolist() if str(v).strip()]
-    unique = list(dict.fromkeys(cleaned))
-    if len(unique) == 1:
-        return unique[0]
-    return None
+        return []
+    cleaned = [_safe_str(v) for v in df["team_label"].tolist()]
+    return list(dict.fromkeys(c for c in cleaned if c))
+
+
+def _single_team_label(df: pd.DataFrame) -> str | None:
+    unique = _unique_team_labels(df)
+    return unique[0] if len(unique) == 1 else None
 
 
 def _check_single_group_summary(df: pd.DataFrame, key_cols: list[str], name: str) -> None:
-    if "team_label" in df.columns:
-        teams = {str(v).strip() for v in df["team_label"].dropna().tolist() if str(v).strip()}
-        if len(teams) > 1:
-            raise ValueError(
-                f"{name} contains multiple team_label values ({sorted(teams)}); "
-                "filter to a single team before plotting."
-            )
+    teams = _unique_team_labels(df)
+    if len(teams) > 1:
+        raise ValueError(
+            f"{name} contains multiple team_label values ({sorted(teams)}); "
+            "filter to a single team before plotting."
+        )
     if df.duplicated(subset=key_cols).any():
         raise ValueError(
             f"Duplicate {tuple(key_cols)} rows detected in {name}; "
             "filter to a single team/group before plotting."
+        )
+
+
+def _check_matching_single_team(
+    normalized_df: pd.DataFrame,
+    summary_df: pd.DataFrame,
+    summary_name: str,
+) -> None:
+    norm_teams = _unique_team_labels(normalized_df)
+    if len(norm_teams) > 1:
+        raise ValueError(
+            f"normalized_df contains multiple team_label values ({sorted(norm_teams)}); "
+            "filter to a single team before plotting."
+        )
+    sum_teams = _unique_team_labels(summary_df)
+    if len(sum_teams) == 1 and len(norm_teams) == 1 and sum_teams[0] != norm_teams[0]:
+        raise ValueError(
+            f"team_label mismatch between {summary_name} ({sum_teams[0]!r}) "
+            f"and normalized_df ({norm_teams[0]!r})."
         )
 
 
@@ -204,14 +224,14 @@ def _validate_preset(preset: str) -> tuple[int, int]:
 def _format_polar_title(
     header: str,
     n_events: int,
-    resultant_r: float,
-    shot_share_pct: float,
+    resultant_r: float | None,
+    shot_share_pct: float | None,
     dominant_direction: Any,
     reliability_flag: Any,
 ) -> str:
-    low_tag = " [low_sample]" if str(reliability_flag).strip() == "low_sample" else ""
-    r_str = f"{resultant_r:.2f}" if np.isfinite(resultant_r) else "-"
-    shot_str = f"{shot_share_pct:.0f}%" if np.isfinite(shot_share_pct) else "-"
+    low_tag = " [low_sample]" if _safe_str(reliability_flag).lower() == "low_sample" else ""
+    r_str = f"{resultant_r:.2f}" if (resultant_r is not None and np.isfinite(resultant_r)) else "-"
+    shot_str = f"{shot_share_pct:.0f}%" if (shot_share_pct is not None and np.isfinite(shot_share_pct)) else "-"
     dom_str = _safe_str(dominant_direction) or "-"
     return f"{header}{low_tag}\nn={n_events} | R={r_str} | Shot={shot_str}\nDom: {dom_str}"
 
@@ -270,11 +290,12 @@ def _infer_zone_preset(normalized_df: pd.DataFrame, zone_summary_df: pd.DataFram
         and {"x_start", "y_start"}.issubset(normalized_df.columns)
         and {"zone_id", "n_events"}.issubset(zone_summary_df.columns)
     ):
-        expected = {
-            str(r["zone_id"]): int(r["n_events"])
-            for _, r in zone_summary_df.iterrows()
-            if pd.notna(r["n_events"]) and int(r["n_events"]) > 0
-        }
+        expected: dict[str, int] = {}
+        for r in zone_summary_df.to_dict("records"):
+            n_val = _safe_int(r.get("n_events"))
+            z_id = _safe_str(r.get("zone_id"))
+            if z_id and n_val is not None and n_val > 0:
+                expected[z_id] = n_val
         if expected:
             best_preset = "6x3"
             best_error = float("inf")
@@ -567,8 +588,12 @@ def plot_zone_consistency_map(
     for row in populated.to_dict("records"):
         c_val = _safe_int(row.get("zone_col"))
         r_val = _safe_int(row.get("zone_row"))
-        if c_val is not None and r_val is not None and 0 <= c_val < n_cols and 0 <= r_val < n_rows:
-            cell_map[(c_val, r_val)] = row
+        if c_val is None or r_val is None or not (0 <= c_val < n_cols and 0 <= r_val < n_rows):
+            raise ValueError(
+                f"Zone ({c_val}, {r_val}) is out of bounds for preset {preset!r} "
+                f"({n_cols} cols x {n_rows} rows); check that zone_summary_df matches preset."
+            )
+        cell_map[(c_val, r_val)] = row
 
     for col in range(n_cols):
         for row_idx in range(n_rows):
@@ -706,11 +731,17 @@ def plot_zone_rose_grid(
         _save_figure(fig, save_path)
         return fig
 
+    missing = [col for col in ("zone_id", "n_events") if col not in zone_summary_df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns for zone rose grid: {missing}")
+
     _check_single_group_summary(zone_summary_df, ["zone_id"], "zone_summary_df")
+    _check_matching_single_team(normalized_df, zone_summary_df, "zone_summary_df")
 
     summary = zone_summary_df.copy()
-    summary["_n_num"] = pd.to_numeric(summary["n_events"], errors="coerce").fillna(0)
-    summary = summary.loc[summary["_n_num"] > 0].copy()
+    n_num = pd.to_numeric(summary["n_events"], errors="coerce")
+    summary["_n_num"] = n_num
+    summary = summary.loc[np.isfinite(n_num.to_numpy(dtype=np.float64, na_value=np.nan)) & (n_num > 0)].copy()
     if summary.empty:
         fig = _placeholder_figure(title=base_title, with_pitch=False)
         _save_figure(fig, save_path)
@@ -737,8 +768,8 @@ def plot_zone_rose_grid(
         sub_title = _format_polar_title(
             z_id,
             int(row["_n_num"]),
-            float(row.get("resultant_length_r", float("nan"))),
-            float(row.get("shot_share_pct", float("nan"))),
+            _safe_float(row.get("resultant_length_r")),
+            _safe_float(row.get("shot_share_pct")),
             row.get("dominant_direction", ""),
             row.get("reliability_flag", ""),
         )
@@ -771,13 +802,19 @@ def plot_distance_band_roses(
         _save_figure(fig, save_path)
         return fig
 
+    missing = [col for col in ("distance_band", "n_events") if col not in dist_summary_df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns for distance-band roses: {missing}")
+
     _check_single_group_summary(dist_summary_df, ["distance_band"], "dist_summary_df")
+    _check_matching_single_team(normalized_df, dist_summary_df, "dist_summary_df")
 
     summary_map: dict[str, dict[str, Any]] = {}
     for row in dist_summary_df.to_dict("records"):
-        n_val = _safe_int(row.get("n_events")) or 0
-        if n_val > 0:
-            summary_map[str(row["distance_band"])] = row
+        band = _safe_str(row.get("distance_band"))
+        n_val = _safe_int(row.get("n_events"))
+        if band in DISTANCE_BAND_LABELS and n_val is not None and n_val > 0:
+            summary_map[band] = row
 
     if not summary_map:
         fig = _placeholder_figure(title=base_title, with_pitch=False)
@@ -820,9 +857,9 @@ def plot_distance_band_roses(
         counts = sector_counts_for_angles(angles, DISTANCE_SECTOR_LABELS)
         sub_title = _format_polar_title(
             band,
-            int(row["n_events"]),
-            float(row.get("resultant_length_r", float("nan"))),
-            float(row.get("shot_share_pct", float("nan"))),
+            _safe_int(row.get("n_events")) or 0,
+            _safe_float(row.get("resultant_length_r")),
+            _safe_float(row.get("shot_share_pct")),
             row.get("dominant_direction", ""),
             row.get("reliability_flag", ""),
         )
