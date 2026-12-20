@@ -14,6 +14,13 @@ from football_tracker.homography import (
     estimate_homography,
     project_points,
 )
+from football_tracker.metadata import (
+    METADATA_COLUMNS,
+    NORMALIZED_EVENT_COLUMNS,
+    normalize_events_with_metadata,
+    render_team_swatches,
+    upsert_clip_metadata,
+)
 from football_tracker.team import (
     AttackDirectionInference,
     TeamClassifier,
@@ -41,6 +48,11 @@ __all__ = [
     "HomographySmoother",
     "estimate_homography",
     "project_points",
+    "METADATA_COLUMNS",
+    "NORMALIZED_EVENT_COLUMNS",
+    "normalize_events_with_metadata",
+    "render_team_swatches",
+    "upsert_clip_metadata",
     "AttackDirectionInference",
     "TeamClassifier",
     "assign_goalkeeper_teams",
