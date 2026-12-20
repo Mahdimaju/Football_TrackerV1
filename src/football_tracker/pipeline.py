@@ -33,6 +33,7 @@ _WEIGHT_FILENAMES: tuple[str, str, str] = (
     "football-ball-detection.pt",
     "football-pitch-detection.pt",
 )
+_ANNOUNCED_GPU: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,7 @@ class FrameDetectorProtocol(Protocol):
 
 def detect_device(prefer_gpu: bool = True) -> str:
     """Return 'cuda' when prefer_gpu is True and PyTorch reports a CUDA device, else 'cpu'."""
+    global _ANNOUNCED_GPU
     if not prefer_gpu:
         return "cpu"
     try:
@@ -68,7 +70,9 @@ def detect_device(prefer_gpu: bool = True) -> str:
 
     if torch is not None and torch.cuda.is_available():
         gpu_name = torch.cuda.get_device_name(0)
-        print(f"GPU CUDA aktif: {gpu_name}")
+        if _ANNOUNCED_GPU != gpu_name:
+            print(f"GPU CUDA aktif: {gpu_name}")
+            _ANNOUNCED_GPU = gpu_name
         return "cuda"
     return "cpu"
 
@@ -105,6 +109,8 @@ def download_starter_assets(
         if gdown_module is None:
             import gdown as gdown_module
         gdown_module.download(id=file_id, output=str(dest), quiet=False)
+        if not dest.exists() or dest.stat().st_size == 0:
+            raise RuntimeError(f"Download failed or produced empty file: {dest}")
     return assets
 
 
@@ -168,17 +174,57 @@ class YoloBroadcastDetector:
         self._prev_ball_xy = None
 
     def _detect_pitch(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        num_kpts = len(self.config.pitch.vertices())
         result = self._pitch_model.predict(frame_bgr, device=self.device, verbose=False)[0]
         keypoints = getattr(result, "keypoints", None)
         if keypoints is None or keypoints.xy is None or len(keypoints.xy) == 0:
-            return np.zeros((32, 2), dtype=np.float64), np.zeros((32,), dtype=np.float64)
+            return (
+                np.zeros((num_kpts, 2), dtype=np.float64),
+                np.zeros((num_kpts,), dtype=np.float64),
+            )
 
         xy = np.asarray(keypoints.xy[0].cpu().numpy(), dtype=np.float64)
+        if xy.ndim != 2 or xy.shape[0] == 0:
+            return (
+                np.zeros((num_kpts, 2), dtype=np.float64),
+                np.zeros((num_kpts,), dtype=np.float64),
+            )
         if keypoints.conf is not None and len(keypoints.conf) > 0:
             conf = np.asarray(keypoints.conf[0].cpu().numpy(), dtype=np.float64)
+            if conf.shape[0] != xy.shape[0]:
+                conf = ((xy[:, 0] > 1.0) & (xy[:, 1] > 1.0)).astype(np.float64)
         else:
             conf = ((xy[:, 0] > 1.0) & (xy[:, 1] > 1.0)).astype(np.float64)
         return xy, conf
+
+    def detect_player_boxes(self, frame_bgr: np.ndarray) -> list[dict[str, Any]]:
+        """Run player-only untracked detection for fast Pass 1 jersey sampling."""
+        sv = self._sv
+        result = self._player_model.predict(
+            frame_bgr,
+            imgsz=self.config.player_imgsz,
+            conf=self.config.player_conf,
+            device=self.device,
+            verbose=False,
+        )[0]
+        dets = sv.Detections.from_ultralytics(result)
+        if len(dets) == 0 or dets.class_id is None:
+            return []
+
+        filtered = dets[dets.class_id == self.config.player_class_id]
+        if len(filtered) == 0:
+            return []
+
+        confs = filtered.confidence if filtered.confidence is not None else np.ones(len(filtered))
+        return [
+            {
+                "track_id": -1,
+                "class_id": int(class_id),
+                "bbox": [float(v) for v in bbox],
+                "conf": float(conf),
+            }
+            for bbox, class_id, conf in zip(filtered.xyxy, filtered.class_id, confs)
+        ]
 
     def _detect_people(self, frame_bgr: np.ndarray) -> list[dict[str, Any]]:
         sv = self._sv
@@ -200,7 +246,7 @@ class YoloBroadcastDetector:
 
         keep = np.isin(dets.class_id, list(allowed))
         tracked = self._tracker.update_with_detections(dets[keep])
-        if len(tracked) == 0 or tracked.tracker_id is None:
+        if len(tracked) == 0 or tracked.tracker_id is None or tracked.class_id is None:
             return []
 
         output: list[dict[str, Any]] = []
@@ -208,6 +254,8 @@ class YoloBroadcastDetector:
         for bbox, track_id, class_id, conf in zip(
             tracked.xyxy, tracked.tracker_id, tracked.class_id, confs
         ):
+            if track_id is None or int(track_id) < 0:
+                continue
             output.append(
                 {
                     "track_id": int(track_id),
@@ -291,7 +339,10 @@ def _fit_team_classifier(
     method: str,
     total_frames: int,
 ) -> tuple[TeamClassifier | None, tuple[str, str]]:
-    _reset_detector(detector)
+    player_boxes_fn = getattr(detector, "detect_player_boxes", None)
+    use_player_only = callable(player_boxes_fn)
+    if not use_player_only:
+        _reset_detector(detector)
     stride = 30 if total_frames >= 150 else max(1, total_frames // 5) if total_frames > 0 else 30
 
     crops: list[np.ndarray] = []
@@ -303,7 +354,10 @@ def _fit_team_classifier(
             if not ok:
                 break
             if frame_idx % stride == 0:
-                _, _, dets, _ = detector.detect_frame(frame_idx, frame)
+                if use_player_only:
+                    dets = player_boxes_fn(frame)
+                else:
+                    _, _, dets, _ = detector.detect_frame(frame_idx, frame)
                 for det in dets:
                     if int(det["class_id"]) == config.player_class_id:
                         crop = _crop_bbox(frame, det["bbox"])
@@ -316,7 +370,10 @@ def _fit_team_classifier(
     if len(crops) < 2:
         return None, NEUTRAL_TEAM_HEX
 
-    classifier_device = detect_device() if method == "siglip" else "cpu"
+    if method == "siglip":
+        classifier_device = getattr(detector, "device", None) or detect_device()
+    else:
+        classifier_device = "cpu"
     classifier = TeamClassifier(method=method, device=classifier_device)
     classifier.fit(crops)
     return classifier, classifier.team_hex_colors()
@@ -341,10 +398,16 @@ def _write_qa_video(
     writer: cv2.VideoWriter | None = None
     trail: deque[tuple[float, float]] = deque(maxlen=15)
     try:
+        if not cap.isOpened():
+            raise ValueError(f"Failed to open source video for QA annotation: {source_video}")
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if width <= 0 or height <= 0:
+            raise ValueError(f"Invalid video dimensions ({width}x{height}): {source_video}")
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(str(output_video), fourcc, fps, (width, height))
+        if not writer.isOpened():
+            raise RuntimeError(f"Failed to open QA VideoWriter for: {output_video}")
 
         frame_idx = 0
         empty_frame = tracks_df.iloc[0:0]
@@ -358,6 +421,10 @@ def _write_qa_video(
                 bx, by = ball_rows.iloc[0][["px_x", "px_y"]]
                 if np.isfinite(bx) and np.isfinite(by):
                     trail.append((float(bx), float(by)))
+                else:
+                    trail.clear()
+            else:
+                trail.clear()
 
             active_label = next(
                 (label for start_f, end_f, label in event_windows if start_f <= frame_idx <= end_f),
@@ -560,6 +627,9 @@ def extract_clip(
         tracks_df.loc[ball_idx, "x_raw"] = cleaned_xy[:, 0]
         tracks_df.loc[ball_idx, "y_raw"] = cleaned_xy[:, 1]
         tracks_df.loc[ball_idx, "is_interpolated"] = is_interp.astype(bool)
+        tracks_df.loc[ball_idx, "homography_valid"] = (
+            np.isfinite(cleaned_xy[:, 0]) & np.isfinite(cleaned_xy[:, 1])
+        )
 
     inference = infer_clip_attack_direction(
         tracks_df,
@@ -642,7 +712,11 @@ def run_batch_extraction(
     summaries: list[ClipExtractionSummary] = []
     active_detector = detector
 
-    for clip_path in sorted(config.input_clips_dir.glob("*.mp4")):
+    clip_paths = sorted(
+        (p for p in config.input_clips_dir.iterdir() if p.is_file() and p.suffix.lower() == ".mp4"),
+        key=lambda p: p.name.lower(),
+    )
+    for clip_path in clip_paths:
         clip_id = clip_path.stem
         tracks_path = config.tracks_dir / f"{clip_id}_tracks.parquet"
         events_path = config.events_dir / f"{clip_id}_events.csv"
@@ -708,7 +782,7 @@ def export_filtered_event_highlights(
                 total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
                 width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
                 height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                if fps <= 0.0 or total_frames <= 0:
+                if fps <= 0.0 or total_frames <= 0 or width <= 0 or height <= 0:
                     continue
 
                 if writer is None:
@@ -720,12 +794,20 @@ def export_filtered_event_highlights(
                         fps,
                         target_size,
                     )
+                    if not writer.isOpened():
+                        writer.release()
+                        writer = None
+                        raise RuntimeError(f"Failed to open highlight VideoWriter for: {out_path}")
 
                 start_f = max(0, int(round((float(row.start_time_s) - pad_seconds) * fps)))
                 end_f = min(total_frames - 1, int(round((float(row.end_time_s) + pad_seconds) * fps)))
+                dist_val = float(row.dist_to_goal_m)
+                angle_val = float(row.pitch_angle_deg)
+                dist_str = f"{dist_val:.1f}m" if np.isfinite(dist_val) else "N/A"
+                angle_str = f"{angle_val:.0f} deg" if np.isfinite(angle_val) else "N/A"
                 label = (
                     f"{row.clip_id} | {row.event_type} | {row.team_label} | "
-                    f"dist={float(row.dist_to_goal_m):.1f}m | angle={float(row.pitch_angle_deg):.0f} deg"
+                    f"dist={dist_str} | angle={angle_str}"
                 )
 
                 cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
@@ -755,5 +837,6 @@ def export_filtered_event_highlights(
             writer.release()
 
     if writer is None or frames_written == 0:
+        out_path.unlink(missing_ok=True)
         return None
     return out_path

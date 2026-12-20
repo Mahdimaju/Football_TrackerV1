@@ -122,7 +122,12 @@ def test_package_exports() -> None:
         assert symbol in ft.__all__, f"Export not listed in __all__: {symbol}"
 
 
-def test_detect_device_handles_cpu_cuda_and_missing_torch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_detect_device_handles_cpu_cuda_and_missing_torch(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import football_tracker.pipeline as pipeline_mod
+
+    monkeypatch.setattr(pipeline_mod, "_ANNOUNCED_GPU", None)
     assert ft.detect_device(prefer_gpu=False) == "cpu"
 
     monkeypatch.setitem(sys.modules, "torch", None)
@@ -139,6 +144,9 @@ def test_detect_device_handles_cpu_cuda_and_missing_torch(monkeypatch: pytest.Mo
     )
     monkeypatch.setitem(sys.modules, "torch", gpu_torch)
     assert ft.detect_device(prefer_gpu=True) == "cuda"
+    assert ft.detect_device(prefer_gpu=True) == "cuda"
+    out = capsys.readouterr().out
+    assert out.count("GPU CUDA aktif: Tesla T4") == 1
 
 
 def test_download_starter_assets_skips_existing_and_defaults_to_four_clips(
@@ -180,6 +188,16 @@ def test_download_starter_assets_skips_existing_and_defaults_to_four_clips(
     weights_only = ft.download_starter_assets(config, download_clips=False)
     assert set(weights_only.keys()) == set(weight_names)
     assert calls == []
+
+    # Silent empty download raises RuntimeError instead of pretending success.
+    empty_cfg = PipelineConfig(drive_root=tmp_path / "empty_dl")
+    monkeypatch.setitem(
+        sys.modules,
+        "gdown",
+        types.SimpleNamespace(download=lambda *, id, output, quiet=False: output),
+    )
+    with pytest.raises(RuntimeError, match="empty|failed"):
+        ft.download_starter_assets(empty_cfg, download_clips=False)
 
 
 def test_run_batch_extraction_end_to_end_skip_and_force_preserves_verified(tmp_path: Path) -> None:
@@ -408,5 +426,434 @@ def test_indonesian_readme_exists_with_quick_start() -> None:
         "pitch_angle_deg",
         "goal_relative_angle_deg",
         "pytest",
+        ".MP4",
     ):
         assert token in content, f"README missing token: {token}"
+
+
+class _PlayerBoxDetector(_MockDetector):
+    """Detector exposing untracked Pass 1 player box sampling."""
+
+    def __init__(self, pitch: PitchGeometry) -> None:
+        super().__init__(pitch)
+        self.player_box_calls = 0
+
+    def detect_player_boxes(self, frame_bgr: np.ndarray) -> list[dict]:
+        self.player_box_calls += 1
+        return [
+            {"track_id": -1, "class_id": 2, "bbox": [220.0, 140.0, 260.0, 220.0], "conf": 0.92},
+            {"track_id": -1, "class_id": 2, "bbox": [380.0, 140.0, 420.0, 220.0], "conf": 0.91},
+        ]
+
+
+def test_pass1_uses_detect_player_boxes_and_ball_homography_valid_matches_cleanup(
+    tmp_path: Path,
+) -> None:
+    config = PipelineConfig(drive_root=tmp_path)
+    config.ensure_directories()
+    clip_path = config.input_clips_dir / "uppercase_clip.MP4"
+    _make_dummy_video(clip_path, num_frames=12, fps=25.0)
+    (config.input_clips_dir / "notes.txt").write_text("ignore me", encoding="utf-8")
+
+    class _GapAndSpikeDetector(_PlayerBoxDetector):
+        def detect_frame(self, frame_idx: int, frame_bgr: np.ndarray):
+            kpts, conf, dets, ball_xy = super().detect_frame(frame_idx, frame_bgr)
+            if frame_idx in (4, 5):
+                # Short 2-frame occlusion -> interpolated -> homography_valid must be True
+                return kpts, conf, dets, None
+            if frame_idx == 11:
+                # Trailing teleport spike inside valid pitch bounds -> rejected, cannot extrapolate -> homography_valid must be False
+                return kpts, conf, dets, np.array([590.0, 50.0], dtype=np.float64)
+            return kpts, conf, dets, ball_xy
+
+    det = _GapAndSpikeDetector(config.pitch)
+    summaries = ft.run_batch_extraction(
+        config,
+        force_reprocess=False,
+        detector=det,
+        team_classifier_method="hsv",
+        write_qa_video=False,
+    )
+    assert [s.clip_id for s in summaries] == ["uppercase_clip"]
+    # Pass 1 used detect_player_boxes, so detect_frame ran only once per frame in Pass 2.
+    assert det.player_box_calls > 0
+    assert det.detect_calls == 12
+
+    tracks_df = ft.load_tracks(summaries[0].tracks_path)
+    ball_df = tracks_df[tracks_df["entity_type"] == "ball"].set_index("frame_idx")
+    for interp_f in (4, 5):
+        assert bool(ball_df.loc[interp_f, "is_interpolated"]) is True
+        assert bool(ball_df.loc[interp_f, "homography_valid"]) is True
+        assert np.isfinite(ball_df.loc[interp_f, "x_raw"])
+    assert np.isnan(ball_df.loc[11, "x_raw"])
+    assert bool(ball_df.loc[11, "homography_valid"]) is False
+
+
+def test_qa_video_resets_ball_trail_on_missing_ball(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import football_tracker.pipeline as pipeline_mod
+
+    clip_path = tmp_path / "qa_src.mp4"
+    _make_dummy_video(clip_path, num_frames=4, fps=25.0)
+    rows = []
+    for f, bx in [(0, 100.0), (1, np.nan), (2, 300.0), (3, 310.0)]:
+        rows.append(
+            {
+                "frame_idx": f,
+                "time_s": f / 25.0,
+                "entity_type": "ball",
+                "track_id": -1,
+                "raw_team_id": -1,
+                "x_raw": 20.0 if np.isfinite(bx) else np.nan,
+                "y_raw": 20.0 if np.isfinite(bx) else np.nan,
+                "px_x": bx,
+                "px_y": 150.0 if np.isfinite(bx) else np.nan,
+                "conf": 1.0 if np.isfinite(bx) else 0.0,
+                "homography_valid": bool(np.isfinite(bx)),
+                "is_interpolated": False,
+            }
+        )
+    tracks_df = pd.DataFrame(rows, columns=TRACK_COLUMNS)
+    events_df = pd.DataFrame(columns=RAW_EVENT_COLUMNS)
+    seen_trails: list[list[tuple[float, float]]] = []
+
+    def fake_annotate(frame_bgr, frame_tracks_df, ball_trail_px, active_event_label=None, pitch=None):
+        seen_trails.append(list(ball_trail_px))
+        return frame_bgr
+
+    monkeypatch.setattr(pipeline_mod, "annotate_qa_frame", fake_annotate)
+    out = pipeline_mod._write_qa_video(
+        clip_path, tmp_path / "qa_out.mp4", tracks_df, events_df, fps=25.0, pitch=PitchGeometry()
+    )
+    assert out.exists()
+    assert seen_trails[0] == [(100.0, 150.0)]
+    assert seen_trails[1] == []
+    assert seen_trails[2] == [(300.0, 150.0)]
+    assert seen_trails[3] == [(300.0, 150.0), (310.0, 150.0)]
+
+
+def test_export_highlights_resizes_clips_and_formats_nan_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    _make_dummy_video(clips_dir / "c1.mp4", num_frames=20, fps=25.0)
+    # Second clip has different resolution (320x180)
+    c2_path = clips_dir / "c2.mp4"
+    writer = cv2.VideoWriter(str(c2_path), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (320, 180))
+    for _ in range(20):
+        writer.write(np.zeros((180, 320, 3), dtype=np.uint8))
+    writer.release()
+
+    captured_labels: list[str] = []
+    orig_put_text = cv2.putText
+
+    def spy_put_text(img, text, *args, **kwargs):
+        captured_labels.append(text)
+        return orig_put_text(img, text, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, "putText", spy_put_text)
+
+    r1 = {col: 0 for col in NORMALIZED_EVENT_COLUMNS}
+    r1.update(
+        {
+            "clip_id": "c1",
+            "event_type": "pass_completed",
+            "team_label": "A",
+            "start_time_s": 0.1,
+            "end_time_s": 0.2,
+            "dist_to_goal_m": float("nan"),
+            "pitch_angle_deg": float("nan"),
+        }
+    )
+    r2 = dict(r1, clip_id="c2", dist_to_goal_m=18.4, pitch_angle_deg=12.0)
+    df = pd.DataFrame([r1, r2])
+
+    out_path = tmp_path / "reel.mp4"
+    res = ft.export_filtered_event_highlights(df, clips_dir, out_path, max_events=2, pad_seconds=0.05)
+    assert res == out_path
+    assert any("N/A" in lbl and "nan" not in lbl.lower() for lbl in captured_labels)
+    assert any("18.4m" in lbl for lbl in captured_labels)
+
+    cap = cv2.VideoCapture(str(out_path))
+    assert int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) == 640
+    assert int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == 360
+    assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) > 0
+    cap.release()
+
+    # Zero frames written (event far beyond clip end) deletes empty output file and returns None.
+    r_empty = dict(r1, clip_id="c1", start_time_s=99.0, end_time_s=100.0)
+    empty_out = tmp_path / "should_not_exist.mp4"
+    assert ft.export_filtered_event_highlights(pd.DataFrame([r_empty]), clips_dir, empty_out, pad_seconds=0.0) is None
+    assert not empty_out.exists()
+
+
+def test_yolo_broadcast_detector_mocked_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = PipelineConfig(drive_root=tmp_path)
+    config.ensure_directories()
+    for name in STARTER_WEIGHTS:
+        (config.weights_dir / name).write_bytes(b"pt")
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self._arr = np.asarray(arr, dtype=np.float32)
+
+        def __len__(self):
+            return len(self._arr)
+
+        def __getitem__(self, idx):
+            return _FakeTensor(self._arr[idx])
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    nms_seen: list[float] = []
+
+    class _FakeDetections:
+        def __init__(self, xyxy, class_id=None, confidence=None, tracker_id=None):
+            self.xyxy = np.asarray(xyxy, dtype=np.float32).reshape(-1, 4)
+            self.class_id = None if class_id is None else np.asarray(class_id)
+            self.confidence = None if confidence is None else np.asarray(confidence, dtype=np.float32)
+            self.tracker_id = None if tracker_id is None else np.asarray(tracker_id)
+
+        def __len__(self):
+            return len(self.xyxy)
+
+        def __getitem__(self, mask):
+            return _FakeDetections(
+                self.xyxy[mask],
+                None if self.class_id is None else self.class_id[mask],
+                None if self.confidence is None else self.confidence[mask],
+                None if self.tracker_id is None else self.tracker_id[mask],
+            )
+
+        def with_nms(self, threshold=0.1):
+            nms_seen.append(threshold)
+            return self
+
+        @classmethod
+        def from_ultralytics(cls, result):
+            return result
+
+    tracker_state = {"instances": 0, "next_out": None}
+
+    class _FakeByteTrack:
+        def __init__(self, minimum_consecutive_frames=3):
+            tracker_state["instances"] += 1
+
+        def update_with_detections(self, dets):
+            return tracker_state["next_out"]
+
+    slicer_state = {"kwargs": None, "out": _FakeDetections([])}
+
+    class _FakeSlicer:
+        def __init__(self, callback, slice_wh, overlap_filter_strategy=None):
+            slicer_state["kwargs"] = {
+                "slice_wh": slice_wh,
+                "overlap_filter_strategy": overlap_filter_strategy,
+            }
+
+        def __call__(self, frame):
+            return slicer_state["out"]
+
+    fake_sv = types.SimpleNamespace(
+        Detections=_FakeDetections,
+        ByteTrack=_FakeByteTrack,
+        InferenceSlicer=_FakeSlicer,
+        OverlapFilter=types.SimpleNamespace(NONE="none"),
+    )
+
+    model_calls = {"pitch": 0, "player": 0, "ball": 0}
+    model_outputs = {"pitch": None, "player": None, "ball": _FakeDetections([])}
+
+    class _FakeYOLO:
+        def __init__(self, path: str):
+            if "pitch" in path:
+                self.kind = "pitch"
+            elif "player" in path:
+                self.kind = "player"
+            else:
+                self.kind = "ball"
+
+        def predict(self, *args, **kwargs):
+            model_calls[self.kind] += 1
+            return [model_outputs[self.kind]]
+
+    monkeypatch.setitem(sys.modules, "ultralytics", types.SimpleNamespace(YOLO=_FakeYOLO))
+    monkeypatch.setitem(sys.modules, "supervision", fake_sv)
+
+    det = ft.YoloBroadcastDetector(config, device="cpu")
+    assert slicer_state["kwargs"] == {"slice_wh": (640, 640), "overlap_filter_strategy": "none"}
+
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+
+    # Empty (1, 0, 2) pitch keypoints with conf=None
+    model_outputs["pitch"] = types.SimpleNamespace(
+        keypoints=types.SimpleNamespace(xy=_FakeTensor(np.zeros((1, 0, 2))), conf=None)
+    )
+    kpts, kconf = det._detect_pitch(frame)
+    assert kpts.shape == (32, 2) and kconf.shape == (32,)
+    assert np.all(kpts == 0) and np.all(kconf == 0)
+
+    # Valid pitch keypoints with conf=None -> 1.0 where x>1 & y>1
+    xy_valid = np.full((1, 32, 2), 10.0)
+    xy_valid[0, 0] = [0.0, 0.0]
+    model_outputs["pitch"] = types.SimpleNamespace(
+        keypoints=types.SimpleNamespace(xy=_FakeTensor(xy_valid), conf=None)
+    )
+    kpts, kconf = det._detect_pitch(frame)
+    assert kconf[0] == 0.0 and kconf[1] == 1.0
+
+    # _detect_people guards class_id=None, tracker_id=None, tracker_id=-1, and ball class
+    model_outputs["player"] = _FakeDetections(
+        [[0, 0, 10, 20], [10, 0, 20, 20], [20, 0, 30, 20]],
+        class_id=[0, 2, 2],
+        confidence=[0.9, 0.8, 0.7],
+    )
+    tracker_state["next_out"] = _FakeDetections([[10, 0, 20, 20]], class_id=None, tracker_id=[5])
+    assert det._detect_people(frame) == []
+    tracker_state["next_out"] = _FakeDetections([[10, 0, 20, 20]], class_id=[2], tracker_id=None)
+    assert det._detect_people(frame) == []
+    tracker_state["next_out"] = _FakeDetections(
+        [[10, 0, 20, 20], [20, 0, 30, 20]],
+        class_id=[2, 2],
+        confidence=[0.8, 0.7],
+        tracker_id=[-1, 7],
+    )
+    people = det._detect_people(frame)
+    assert len(people) == 1 and people[0]["track_id"] == 7
+
+    # detect_player_boxes bypasses pitch, slicer, and ByteTrack
+    pitch_before, tracks_before = model_calls["pitch"], tracker_state["instances"]
+    model_outputs["player"] = _FakeDetections(
+        [[0, 0, 10, 20], [10, 0, 20, 20], [20, 0, 30, 20]],
+        class_id=[1, 2, 3],
+        confidence=[0.9, 0.85, 0.8],
+    )
+    boxes = det.detect_player_boxes(frame)
+    assert len(boxes) == 1 and boxes[0]["class_id"] == 2 and boxes[0]["track_id"] == -1
+    assert model_calls["pitch"] == pitch_before
+    assert tracker_state["instances"] == tracks_before
+
+    # _detect_ball filters class_id, calls with_nms, tracks nearest centroid, and reset clears state
+    slicer_state["out"] = _FakeDetections(
+        [[90, 90, 110, 110], [290, 90, 310, 110], [150, 90, 170, 110]],
+        class_id=[2, 0, 0],
+        confidence=[0.99, 0.9, 0.6],
+    )
+    b1 = det._detect_ball(frame)
+    assert np.allclose(b1, [300.0, 100.0])  # highest conf among ball class_id==0
+    assert nms_seen == [config.ball_nms_threshold]
+
+    slicer_state["out"] = _FakeDetections(
+        [[90, 90, 110, 110], [285, 90, 305, 110]],
+        class_id=[0, 0],
+        confidence=[0.95, 0.5],
+    )
+    b2 = det._detect_ball(frame)
+    assert np.allclose(b2, [295.0, 100.0])  # nearest centroid to previous (300, 100)
+
+    det.reset()
+    assert tracker_state["instances"] == tracks_before + 1
+    b3 = det._detect_ball(frame)
+    assert np.allclose(b3, [100.0, 100.0])  # after reset, highest conf wins again
+
+
+def test_notebook_review_fixes_and_nb2_group_by_team_plots(tmp_path: Path) -> None:
+    nb1 = nbformat.read(NB1_PATH, as_version=4)
+    nb1_text = "\n".join(c.source for c in nb1.cells)
+    assert "opencv-python-headless" not in nb1_text
+    assert "rglob" in nb1_text
+    assert ".lower() == '.mp4'" in nb1_text or '.lower() == ".mp4"' in nb1_text
+
+    nb2 = nbformat.read(NB2_PATH, as_version=4)
+    nb2_text = "\n".join(c.source for c in nb2.cells)
+    for token in ("REPO_URL", "pip install", "umap-learn>=0.5.7", "git", "clone"):
+        assert token in nb2_text, f"Notebook 2 missing standalone setup token: {token}"
+
+    # Verify NB2 plotting cell handles GROUP_BY_TEAM=True with multiple teams without crashing
+    cfg = PipelineConfig(drive_root=tmp_path)
+    cfg.ensure_directories()
+    rows = []
+    for team, x0 in [("A", 30.0), ("B", 60.0)]:
+        for _ in range(6):
+            rows.append(
+                {
+                    "team_label": team,
+                    "event_type": "pass_completed",
+                    "x_start": x0,
+                    "y_start": 34.0,
+                    "x_end": x0 + 12.0,
+                    "y_end": 34.0,
+                    "dist_to_goal_m": 105.0 - x0,
+                    "event_length_m": 12.0,
+                    "pitch_angle_deg": 0.0,
+                    "goal_relative_angle_deg": 0.0,
+                    "goal_relative_folded_deg": 0.0,
+                }
+            )
+    norm_df = pd.DataFrame(rows)
+    zs = ft.summarize_by_zone(norm_df, preset="6x3", min_events=5, group_by_team=True, pitch=cfg.pitch)
+    ds = ft.summarize_by_distance_band(norm_df, min_events=5, group_by_team=True)
+
+    plot_cell_src = next(c.source for c in nb2.cells if c.cell_type == "code" and "plot_zone_consistency_map" in c.source)
+    ns = {
+        "ft": ft,
+        "config": cfg,
+        "normalized_df": norm_df,
+        "zone_summary_df": zs,
+        "dist_summary_df": ds,
+        "GROUP_BY_TEAM": True,
+        "TEAM_FILTER": None,
+        "ZONE_PRESET": "6x3",
+        "MIN_EVENTS": 5,
+    }
+    # Stub IPython.display.Image/display so headless test executes the exact NB2 cell
+    fake_ipython = types.SimpleNamespace(display=types.SimpleNamespace(Image=lambda filename: filename, display=lambda x: None))
+    orig_ipython = sys.modules.get("IPython")
+    orig_ipython_display = sys.modules.get("IPython.display")
+    sys.modules["IPython"] = fake_ipython
+    sys.modules["IPython.display"] = fake_ipython.display
+    try:
+        exec(compile(plot_cell_src, "nb2_plot_cell", "exec"), ns)
+    finally:
+        if orig_ipython is None:
+            sys.modules.pop("IPython", None)
+        else:
+            sys.modules["IPython"] = orig_ipython
+        if orig_ipython_display is None:
+            sys.modules.pop("IPython.display", None)
+        else:
+            sys.modules["IPython.display"] = orig_ipython_display
+
+    for name in (
+        "01_event_vector_map.png",
+        "02_zone_consistency_map.png",
+        "03_zone_rose_grid.png",
+        "04_distance_band_roses.png",
+    ):
+        assert (cfg.reports_dir / name).exists()
+
+    # Also verify default GROUP_BY_TEAM=False with multi-team normalized_df succeeds
+    ns["GROUP_BY_TEAM"] = False
+    ns["zone_summary_df"] = ft.summarize_by_zone(norm_df, preset="6x3", min_events=5, group_by_team=False, pitch=cfg.pitch)
+    ns["dist_summary_df"] = ft.summarize_by_distance_band(norm_df, min_events=5, group_by_team=False)
+    try:
+        sys.modules["IPython"] = fake_ipython
+        sys.modules["IPython.display"] = fake_ipython.display
+        exec(compile(plot_cell_src, "nb2_plot_cell_pooled", "exec"), ns)
+    finally:
+        if orig_ipython is None:
+            sys.modules.pop("IPython", None)
+        else:
+            sys.modules["IPython"] = orig_ipython
+        if orig_ipython_display is None:
+            sys.modules.pop("IPython.display", None)
+        else:
+            sys.modules["IPython.display"] = orig_ipython_display

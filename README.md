@@ -45,7 +45,7 @@ Agar ukuran sampel tiap zona memadai, gunakan sel opsional Kaggle di Notebook 1 
 
 1. Buat token API di akun Kaggle lalu unggah `kaggle.json` ke `~/.kaggle/kaggle.json` (`chmod 600`).
 2. Ubah `RUN_KAGGLE_DOWNLOAD = True` pada Langkah 4 di `01_extract_tracking.ipynb`.
-3. Ekstrak file `.zip` ke `input_clips/` lalu jalankan kembali `run_batch_extraction(config)` (klip lama tidak diproses ulang).
+3. Ekstrak file `.zip` ke `input_clips/` (Notebook 1 otomatis meratakan file `.mp4`/`.MP4` dari subfolder zip ke `input_clips/` dan `run_batch_extraction` membaca ekstensi secara *case-insensitive*) lalu jalankan kembali `run_batch_extraction(config)` (klip lama tidak diproses ulang).
 
 ## Dua Kerangka Sudut Analisis
 
