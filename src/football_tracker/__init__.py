@@ -48,6 +48,14 @@ from football_tracker.trajectory import (
     load_tracks,
     save_tracks,
 )
+from football_tracker.visualization import (
+    annotate_qa_frame,
+    draw_pitch_2d,
+    plot_distance_band_roses,
+    plot_event_vector_map,
+    plot_zone_consistency_map,
+    plot_zone_rose_grid,
+)
 
 __version__ = "0.1.0"
 
@@ -89,4 +97,10 @@ __all__ = [
     "clean_ball_trajectory",
     "load_tracks",
     "save_tracks",
+    "annotate_qa_frame",
+    "draw_pitch_2d",
+    "plot_distance_band_roses",
+    "plot_event_vector_map",
+    "plot_zone_consistency_map",
+    "plot_zone_rose_grid",
 ]
