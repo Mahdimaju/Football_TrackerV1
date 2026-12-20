@@ -4,6 +4,10 @@ from football_tracker.config import (
     STARTER_CLIPS,
     STARTER_WEIGHTS,
 )
+from football_tracker.events import (
+    RAW_EVENT_COLUMNS,
+    extract_clip_events,
+)
 from football_tracker.homography import (
     HomographyResult,
     HomographySmoother,
@@ -31,6 +35,8 @@ __all__ = [
     "PipelineConfig",
     "STARTER_CLIPS",
     "STARTER_WEIGHTS",
+    "RAW_EVENT_COLUMNS",
+    "extract_clip_events",
     "HomographyResult",
     "HomographySmoother",
     "estimate_homography",
