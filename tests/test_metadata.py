@@ -468,6 +468,7 @@ def test_normalize_team_1_opposite_direction_and_filters_flags_and_csv_strings()
     norm, audit = normalize_events_with_metadata(raw, meta)
     assert audit == {
         "included_clips": ["c_low_verified", "c_ok"],
+        "filtered_out_clips": [],
         "skipped_low_conf_clips": ["c_low_unverified"],
         "missing_metadata_clips": ["c_missing"],
         "invalid_metadata_clips": ["c_bad_meta"],
@@ -518,6 +519,7 @@ def test_normalize_empty_and_all_filtered_inputs_return_typed_schema():
     assert len(norm1) == 0
     assert audit1 == {
         "included_clips": [],
+        "filtered_out_clips": [],
         "skipped_low_conf_clips": [],
         "missing_metadata_clips": [],
         "invalid_metadata_clips": [],
@@ -689,4 +691,166 @@ def test_render_team_swatches_decodes_valid_png_and_handles_dollar_labels(tmp_pa
     assert out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     img = cv2.imread(str(out))
     assert img is not None and img.shape[0] > 100 and img.shape[1] > 400
+
+
+def test_duplicate_clip_id_uses_verified_first_in_upsert_and_normalize(tmp_path: Path):
+    # Case A: verified row appears BEFORE unverified duplicate
+    # Case B: unverified row appears BEFORE verified duplicate
+    meta_path = tmp_path / "clip_metadata.csv"
+    dup_df = pd.DataFrame(
+        [
+            _meta_row(
+                clip_id="dup_ver_first",
+                team_0_hex="#AA0000",
+                team_1_hex="#00AA00",
+                team_0_label="VerifiedFirst",
+                team_1_label="OppA",
+                team_0_attack_dir="right_to_left",
+                direction_confidence="low",
+                direction_reason="manual_override",
+                verified_by_user=True,
+            ),
+            _meta_row(
+                clip_id="dup_ver_first",
+                team_0_hex="#111111",
+                team_1_hex="#222222",
+                team_0_label="StaleUnverified",
+                team_1_label="OppStale",
+                team_0_attack_dir="left_to_right",
+                direction_confidence="low",
+                direction_reason="midfield_heuristic",
+                verified_by_user=False,
+            ),
+            _meta_row(
+                clip_id="dup_ver_second",
+                team_0_hex="#333333",
+                team_1_hex="#444444",
+                team_0_label="EarlierUnverified",
+                team_1_label="OppEarlier",
+                team_0_attack_dir="left_to_right",
+                direction_confidence="low",
+                direction_reason="midfield_heuristic",
+                verified_by_user=False,
+            ),
+            _meta_row(
+                clip_id="dup_ver_second",
+                team_0_hex="#0000AA",
+                team_1_hex="#AAAA00",
+                team_0_label="VerifiedSecond",
+                team_1_label="OppB",
+                team_0_attack_dir="right_to_left",
+                direction_confidence="low",
+                direction_reason="manual_override",
+                verified_by_user=True,
+            ),
+        ]
+    )
+    dup_df.to_csv(meta_path, index=False)
+
+    # normalize_events_with_metadata must pick the verified row regardless of row order
+    raw = pd.DataFrame(
+        [
+            _raw_event(clip_id="dup_ver_first", event_idx=0, x_start_raw=25.0, y_start_raw=34.0, x_end_raw=15.0, y_end_raw=34.0),
+            _raw_event(clip_id="dup_ver_second", event_idx=0, x_start_raw=25.0, y_start_raw=34.0, x_end_raw=15.0, y_end_raw=34.0),
+        ]
+    )
+    norm, audit = normalize_events_with_metadata(raw, dup_df)
+    assert audit["included_clips"] == ["dup_ver_first", "dup_ver_second"]
+    assert audit["skipped_low_conf_clips"] == []
+    by_clip = norm.set_index("clip_id")
+    assert by_clip.loc["dup_ver_first", "team_label"] == "VerifiedFirst"
+    assert by_clip.loc["dup_ver_first", "attack_dir"] == "right_to_left"
+    assert bool(by_clip.loc["dup_ver_first", "verified_by_user"]) is True
+    assert by_clip.loc["dup_ver_second", "team_label"] == "VerifiedSecond"
+    assert by_clip.loc["dup_ver_second", "attack_dir"] == "right_to_left"
+    assert bool(by_clip.loc["dup_ver_second", "verified_by_user"]) is True
+
+    # upsert_clip_metadata must preserve the verified row and deduplicate both clips
+    inf_new = AttackDirectionInference("left_to_right", "high", "gk_and_backline")
+    up = upsert_clip_metadata(meta_path, "dup_ver_first", ("#FFFFFF", "#000000"), inf_new)
+    up = upsert_clip_metadata(meta_path, "dup_ver_second", ("#FFFFFF", "#000000"), inf_new)
+    assert len(up) == 2
+    up_by_id = up.set_index("clip_id")
+    assert up_by_id.loc["dup_ver_first", "team_0_label"] == "VerifiedFirst"
+    assert up_by_id.loc["dup_ver_first", "team_0_attack_dir"] == "right_to_left"
+    assert bool(up_by_id.loc["dup_ver_first", "verified_by_user"]) is True
+    assert up_by_id.loc["dup_ver_second", "team_0_label"] == "VerifiedSecond"
+    assert up_by_id.loc["dup_ver_second", "team_0_attack_dir"] == "right_to_left"
+    assert bool(up_by_id.loc["dup_ver_second", "verified_by_user"]) is True
+
+
+def test_audit_report_tracks_filtered_out_clips_across_all_event_filters():
+    meta = pd.DataFrame(
+        [
+            _meta_row(clip_id="c_keep"),
+            _meta_row(clip_id="c_only_restart"),
+            _meta_row(clip_id="c_only_low_q"),
+            _meta_row(clip_id="c_only_bad_team"),
+        ]
+    )
+    raw = pd.DataFrame(
+        [
+            _raw_event(clip_id="c_keep", event_idx=0, receiver_track_id="inf"),
+            _raw_event(clip_id="c_only_restart", event_idx=0, play_context="restart_throw_in", is_restart=True),
+            _raw_event(clip_id="c_only_low_q", event_idx=0, quality_flag="low"),
+            _raw_event(clip_id="c_only_bad_team", event_idx=0, raw_team_id=-1),
+        ]
+    )
+
+    norm, audit = normalize_events_with_metadata(raw, meta)
+    assert len(norm) == 1
+    assert set(audit["included_clips"]) == set(norm["clip_id"]) == {"c_keep"}
+    assert audit["filtered_out_clips"] == ["c_only_bad_team", "c_only_low_q", "c_only_restart"]
+    assert audit["skipped_low_conf_clips"] == []
+    assert audit["missing_metadata_clips"] == []
+    assert audit["invalid_metadata_clips"] == []
+
+    # When 100% of events from metadata-eligible clips are filtered out
+    raw_all_dropped = raw[raw["clip_id"] != "c_keep"].copy()
+    norm_empty, audit_empty = normalize_events_with_metadata(raw_all_dropped, meta)
+    assert list(norm_empty.columns) == NORMALIZED_EVENT_COLUMNS
+    assert len(norm_empty) == 0
+    assert audit_empty["included_clips"] == []
+    assert audit_empty["filtered_out_clips"] == ["c_only_bad_team", "c_only_low_q", "c_only_restart"]
+
+
+def test_all_four_diagonal_quadrants_and_mirrored_rtl_wing_cutbacks():
+    meta = pd.DataFrame(
+        [
+            _meta_row(clip_id="c_ltr", team_0_attack_dir="left_to_right"),
+            _meta_row(clip_id="c_rtl", team_0_attack_dir="right_to_left"),
+        ]
+    )
+    raw = pd.DataFrame(
+        [
+            # 4 diagonal quadrants from (50, 34) under left_to_right
+            _raw_event(clip_id="c_ltr", event_idx=0, x_start_raw=50.0, y_start_raw=34.0, x_end_raw=60.0, y_end_raw=24.0),  # +45
+            _raw_event(clip_id="c_ltr", event_idx=1, x_start_raw=50.0, y_start_raw=34.0, x_end_raw=40.0, y_end_raw=24.0),  # +135
+            _raw_event(clip_id="c_ltr", event_idx=2, x_start_raw=50.0, y_start_raw=34.0, x_end_raw=40.0, y_end_raw=44.0),  # -135
+            _raw_event(clip_id="c_ltr", event_idx=3, x_start_raw=50.0, y_start_raw=34.0, x_end_raw=60.0, y_end_raw=44.0),  # -45
+            # Left-to-right left-wing & right-wing inward cutbacks
+            _raw_event(clip_id="c_ltr", event_idx=4, x_start_raw=85.0, y_start_raw=10.0, x_end_raw=90.0, y_end_raw=25.0),
+            _raw_event(clip_id="c_ltr", event_idx=5, x_start_raw=85.0, y_start_raw=58.0, x_end_raw=90.0, y_end_raw=43.0),
+            # Exact 180-degree rotated right-to-left counterparts (mirror to (85, 10)->(90, 25) and (85, 58)->(90, 43))
+            _raw_event(clip_id="c_rtl", event_idx=0, x_start_raw=20.0, y_start_raw=58.0, x_end_raw=15.0, y_end_raw=43.0),
+            _raw_event(clip_id="c_rtl", event_idx=1, x_start_raw=20.0, y_start_raw=10.0, x_end_raw=15.0, y_end_raw=25.0),
+        ]
+    )
+
+    norm, _ = normalize_events_with_metadata(raw, meta)
+    assert np.isclose(norm.iloc[0]["pitch_angle_deg"], 45.0, atol=1e-6)
+    assert np.isclose(norm.iloc[1]["pitch_angle_deg"], 135.0, atol=1e-6)
+    assert np.isclose(norm.iloc[2]["pitch_angle_deg"], -135.0, atol=1e-6)
+    assert np.isclose(norm.iloc[3]["pitch_angle_deg"], -45.0, atol=1e-6)
+
+    ltr_left, ltr_right, rtl_left, rtl_right = norm.iloc[4], norm.iloc[5], norm.iloc[6], norm.iloc[7]
+    for a, b in ((ltr_left, rtl_left), (ltr_right, rtl_right)):
+        for col in ("x_start", "y_start", "x_end", "y_end", "dist_to_goal_m", "event_length_m", "pitch_angle_deg", "goal_relative_angle_deg", "goal_relative_folded_deg"):
+            assert np.isclose(a[col], b[col], atol=1e-6), f"Mismatch in {col}: {a[col]} vs {b[col]}"
+
+    # All 4 symmetric wing cutbacks across both wings and both attack directions yield identical positive folded angle
+    folded_vals = [r["goal_relative_folded_deg"] for r in (ltr_left, ltr_right, rtl_left, rtl_right)]
+    assert all(v > 0.0 for v in folded_vals)
+    assert np.allclose(folded_vals, folded_vals[0], atol=1e-6)
+
 

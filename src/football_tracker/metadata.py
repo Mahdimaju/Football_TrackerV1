@@ -10,7 +10,6 @@ from typing import Any
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import FancyBboxPatch
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
@@ -53,8 +52,13 @@ _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _FALLBACK_SWATCH_HEX = "#808080"
 
 _TRUE_STRINGS: frozenset[str] = frozenset({"true", "1", "1.0", "yes", "y", "t"})
-_FALSE_STRINGS: frozenset[str] = frozenset(
-    {"false", "0", "0.0", "no", "n", "f", "", "nan", "none", "null"}
+
+_RAW_FLOAT_EVENT_COLUMNS: tuple[str, ...] = (
+    "start_time_s",
+    "end_time_s",
+    "nearest_opponent_m",
+    "ball_peak_speed_mps",
+    "interpolated_ratio",
 )
 
 _INT_NORMALIZED_COLUMNS: frozenset[str] = frozenset(
@@ -105,12 +109,7 @@ def _parse_bool(value: Any) -> bool:
             return False
         return float(value) != 0.0
     if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in _TRUE_STRINGS:
-            return True
-        if norm in _FALSE_STRINGS:
-            return False
-        return False
+        return value.strip().lower() in _TRUE_STRINGS
     try:
         if pd.isna(value):
             return False
@@ -390,7 +389,7 @@ def render_team_swatches(
             )
             fig.savefig(out_path, dpi=150, bbox_inches="tight", facecolor="white")
         finally:
-            plt.close(fig)
+            fig.clear()
         return out_path
 
     n_rows = len(metadata_df)
@@ -613,7 +612,7 @@ def render_team_swatches(
         )
         fig.savefig(out_path, dpi=150, bbox_inches="tight", facecolor="white")
     finally:
-        plt.close(fig)
+        fig.clear()
 
     return out_path
 
@@ -646,6 +645,7 @@ def normalize_events_with_metadata(
     pitch_geom = pitch if pitch is not None else PitchGeometry()
     audit_report: dict[str, list[str]] = {
         "included_clips": [],
+        "filtered_out_clips": [],
         "skipped_low_conf_clips": [],
         "missing_metadata_clips": [],
         "invalid_metadata_clips": [],
@@ -673,15 +673,23 @@ def normalize_events_with_metadata(
     if metadata_df is not None and not metadata_df.empty and "clip_id" in metadata_df.columns:
         for _, mrow in metadata_df.iterrows():
             cid = _clean_str(mrow.get("clip_id", ""))
-            if cid:
-                meta_lookup[cid] = mrow.to_dict()
+            if not cid:
+                continue
+            row_dict = mrow.to_dict()
+            existing = meta_lookup.get(cid)
+            if (
+                existing is None
+                or _parse_bool(row_dict.get("verified_by_user", False))
+                or not _parse_bool(existing.get("verified_by_user", False))
+            ):
+                meta_lookup[cid] = row_dict
 
     if not meta_lookup:
         audit_report["missing_metadata_clips"] = unique_raw_clips
         return _empty_normalized_events_df(), audit_report
 
-    included_meta: dict[str, tuple[str, str, bool, str, str]] = {}
-    included_clips: list[str] = []
+    eligible_meta: dict[str, tuple[str, str, bool, str, str]] = {}
+    eligible_clips: list[str] = []
     skipped_low_conf: list[str] = []
     missing_clips: list[str] = []
     invalid_clips: list[str] = []
@@ -706,40 +714,41 @@ def normalize_events_with_metadata(
 
         t0_label = _clean_str(mrow.get("team_0_label", "")) or f"{cid}_team_0"
         t1_label = _clean_str(mrow.get("team_1_label", "")) or f"{cid}_team_1"
-        included_meta[cid] = (t0_dir, conf, verified, t0_label, t1_label)
-        included_clips.append(cid)
+        eligible_meta[cid] = (t0_dir, conf, verified, t0_label, t1_label)
+        eligible_clips.append(cid)
 
-    audit_report["included_clips"] = sorted(included_clips)
     audit_report["skipped_low_conf_clips"] = sorted(skipped_low_conf)
     audit_report["missing_metadata_clips"] = sorted(missing_clips)
     audit_report["invalid_metadata_clips"] = sorted(invalid_clips)
 
-    if not included_meta:
+    if not eligible_meta:
         return _empty_normalized_events_df(), audit_report
 
-    work = work[work["clip_id"].isin(included_meta)].copy()
+    work = work[work["clip_id"].isin(eligible_meta)].copy()
 
     # Validate raw_team_id in {0, 1}
     team_num = pd.to_numeric(work["raw_team_id"], errors="coerce").to_numpy(dtype=np.float64)
     valid_team = np.isfinite(team_num) & ((team_num == 0.0) | (team_num == 1.0))
     work = work.loc[valid_team].copy()
-    if work.empty:
-        return _empty_normalized_events_df(), audit_report
-    work["raw_team_id"] = team_num[valid_team].astype(np.int64)
+    if not work.empty:
+        work["raw_team_id"] = team_num[valid_team].astype(np.int64)
 
-    # Filter restarts safely (handles CSV strings like "True"/"False")
-    work["is_restart"] = work["is_restart"].map(_parse_bool).astype(bool)
-    if not include_restarts:
-        work = work.loc[~work["is_restart"]].copy()
-        if work.empty:
-            return _empty_normalized_events_df(), audit_report
+        # Filter restarts safely (handles CSV strings like "True"/"False")
+        work["is_restart"] = work["is_restart"].map(_parse_bool).astype(bool)
+        if not include_restarts:
+            work = work.loc[~work["is_restart"]].copy()
 
-    # Filter quality flag
-    q_norm = work["quality_flag"].map(lambda v: _clean_str(v).lower())
-    if min_quality_norm == "high":
-        work = work.loc[q_norm == "high"].copy()
-    elif min_quality_norm == "low":
-        work = work.loc[q_norm.isin({"high", "low"})].copy()
+    if not work.empty:
+        # Filter quality flag
+        q_norm = work["quality_flag"].map(lambda v: _clean_str(v).lower())
+        if min_quality_norm == "high":
+            work = work.loc[q_norm == "high"].copy()
+        elif min_quality_norm == "low":
+            work = work.loc[q_norm.isin({"high", "low"})].copy()
+
+    surviving_clips = sorted(set(work["clip_id"].tolist()))
+    audit_report["included_clips"] = surviving_clips
+    audit_report["filtered_out_clips"] = sorted(set(eligible_clips) - set(surviving_clips))
 
     if work.empty:
         return _empty_normalized_events_df(), audit_report
@@ -750,7 +759,7 @@ def normalize_events_with_metadata(
     confidences: list[str] = []
     verified_flags: list[bool] = []
     for cid, tid in zip(work["clip_id"].tolist(), work["raw_team_id"].tolist()):
-        t0_dir, conf, verified, t0_label, t1_label = included_meta[cid]
+        t0_dir, conf, verified, t0_label, t1_label = eligible_meta[cid]
         if tid == 0:
             team_labels.append(t0_label)
             attack_dirs.append(t0_dir)
@@ -818,15 +827,14 @@ def normalize_events_with_metadata(
     work["goal_relative_angle_deg"] = goal_relative_angle_deg
     work["goal_relative_folded_deg"] = goal_relative_folded_deg
 
-    for col in _FLOAT_NORMALIZED_COLUMNS:
-        if col in ("start_time_s", "end_time_s", "nearest_opponent_m", "ball_peak_speed_mps", "interpolated_ratio"):
-            work[col] = pd.to_numeric(work[col], errors="coerce").astype(np.float64)
+    for col in _RAW_FLOAT_EVENT_COLUMNS:
+        work[col] = pd.to_numeric(work[col], errors="coerce").astype(np.float64)
 
     for col in _INT_NORMALIZED_COLUMNS:
         if col != "raw_team_id":
-            numeric_col = pd.to_numeric(work[col], errors="coerce")
-            if numeric_col.notna().all() and bool(np.all(np.floor(numeric_col) == numeric_col)):
-                work[col] = numeric_col.astype(np.int64)
+            vals = pd.to_numeric(work[col], errors="coerce").to_numpy(dtype=np.float64)
+            if bool(np.all(np.isfinite(vals))) and bool(np.all(np.floor(vals) == vals)):
+                work[col] = vals.astype(np.int64)
 
     work = work[NORMALIZED_EVENT_COLUMNS].reset_index(drop=True)
     return work, audit_report
