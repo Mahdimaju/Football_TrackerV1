@@ -190,9 +190,11 @@ class TeamClassifier:
 
     def _embed_siglip(self, valid_crops: list[np.ndarray]) -> np.ndarray:
         self._ensure_siglip_loaded()
+        import contextlib
         import torch
         from PIL import Image
 
+        use_amp = str(self._resolved_device).startswith("cuda") and hasattr(torch, "autocast")
         embeddings: list[np.ndarray] = []
         for start in range(0, len(valid_crops), self.batch_size):
             batch_bgr = valid_crops[start : start + self.batch_size]
@@ -202,7 +204,12 @@ class TeamClassifier:
             ]
             inputs = self._siglip_processor(images=batch_pil, return_tensors="pt")
             inputs = {k: v.to(self._resolved_device) for k, v in inputs.items()}
-            with torch.no_grad():
+            amp_ctx = (
+                torch.autocast("cuda", dtype=torch.float16)
+                if use_amp
+                else contextlib.nullcontext()
+            )
+            with torch.no_grad(), amp_ctx:
                 outputs = self._siglip_model(**inputs)
                 pooled = getattr(outputs, "pooler_output", None)
                 if pooled is None:

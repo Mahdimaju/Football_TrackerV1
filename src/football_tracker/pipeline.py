@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -402,7 +403,11 @@ def _fit_team_classifier(
         classifier_device = getattr(detector, "device", None) or detect_device()
     else:
         classifier_device = "cpu"
-    classifier = TeamClassifier(method=method, device=classifier_device)
+    classifier = TeamClassifier(
+        method=method,
+        device=classifier_device,
+        batch_size=128 if method == "siglip" else 32,
+    )
     classifier.fit(crops)
     return classifier, classifier.team_hex_colors()
 
@@ -500,6 +505,12 @@ def extract_clip(
     if fps <= 0.0:
         raise ValueError(f"Invalid FPS ({fps}) for video clip: {video}")
 
+    clip_id = video.stem
+    clip_t0 = time.monotonic()
+    print(
+        f"[{clip_id}] Pass 1: sampling jersey pemain ({total_frames} frame)...",
+        flush=True,
+    )
     active_detector = (
         YoloBroadcastDetector(config, device=detect_device())
         if detector is None
@@ -507,6 +518,10 @@ def extract_clip(
     )
     method = team_classifier_method or config.team_classifier_method
     classifier, team_hex = _fit_team_classifier(video, config, active_detector, method, total_frames)
+    print(
+        f"[{clip_id}] Pass 1 selesai ({time.monotonic() - clip_t0:.1f}s), memulai Pass 2...",
+        flush=True,
+    )
 
     # Reset tracker and ball state so Pass 2 starts cleanly from frame 0.
     _reset_detector(active_detector)
@@ -517,8 +532,14 @@ def extract_clip(
     )
 
     rows: list[dict[str, Any]] = []
+    # Bucket player crops per (track_id, 2s window) and predict ONCE per clip
+    # to avoid running SigLIP + UMAP.transform() on every single video frame.
+    bucket_frames = max(1, int(round(fps * 2.0)))
+    bucket_best_crop: dict[tuple[Any, ...], tuple[int, np.ndarray]] = {}
+    player_row_buckets: list[tuple[int, tuple[Any, ...]]] = []
     valid_h_frames = 0
     num_frames = 0
+    pass2_t0 = time.monotonic()
 
     cap = cv2.VideoCapture(str(video))
     try:
@@ -543,10 +564,8 @@ def extract_clip(
             if h_valid:
                 valid_h_frames += 1
 
-            outfield_indices: list[int] = []
-            outfield_crops: list[np.ndarray] = []
             anchors_px: list[tuple[float, float]] = []
-            parsed_dets: list[tuple[str, int, float, float, float]] = []
+            parsed_dets: list[tuple[str, int, float, float, float, list[float]]] = []
 
             for det in dets:
                 entity_type = _entity_type_for_class(int(det["class_id"]), config)
@@ -557,19 +576,8 @@ def extract_clip(
                 anchor_y = float(bbox[3])
                 anchors_px.append((anchor_x, anchor_y))
                 parsed_dets.append(
-                    (entity_type, int(det["track_id"]), anchor_x, anchor_y, float(det["conf"]))
+                    (entity_type, int(det["track_id"]), anchor_x, anchor_y, float(det["conf"]), bbox)
                 )
-                if entity_type == "player" and classifier is not None:
-                    crop = _crop_bbox(frame, bbox)
-                    if crop.size > 0:
-                        outfield_indices.append(len(parsed_dets) - 1)
-                        outfield_crops.append(crop)
-
-            player_team_map: dict[int, int] = {}
-            if classifier is not None and outfield_crops:
-                preds = classifier.predict(outfield_crops)
-                for idx, pred in zip(outfield_indices, preds):
-                    player_team_map[idx] = int(pred)
 
             has_ball = ball_xy_px is not None and np.all(np.isfinite(ball_xy_px))
             if has_ball:
@@ -589,15 +597,16 @@ def extract_clip(
                 pts_m = np.full((len(anchors_px), 2), np.nan, dtype=np.float64)
                 in_bounds = np.zeros(len(anchors_px), dtype=bool)
 
-            for i, (entity_type, track_id, px_x, px_y, conf) in enumerate(parsed_dets):
+            for i, (entity_type, track_id, px_x, px_y, conf, bbox) in enumerate(parsed_dets):
                 is_ok = bool(h_valid and in_bounds[i])
+                row_idx = len(rows)
                 rows.append(
                     {
                         "frame_idx": frame_idx,
                         "time_s": time_s,
                         "entity_type": entity_type,
                         "track_id": track_id,
-                        "raw_team_id": player_team_map.get(i, -1) if entity_type == "player" else -1,
+                        "raw_team_id": -1,
                         "x_raw": float(pts_m[i, 0]) if is_ok else float("nan"),
                         "y_raw": float(pts_m[i, 1]) if is_ok else float("nan"),
                         "px_x": px_x,
@@ -607,6 +616,20 @@ def extract_clip(
                         "is_interpolated": False,
                     }
                 )
+                if entity_type == "player" and classifier is not None:
+                    crop = _crop_bbox(frame, bbox)
+                    if crop.size > 0:
+                        bkey: tuple[Any, ...] = (
+                            ("tid", track_id, frame_idx // bucket_frames)
+                            if track_id >= 0
+                            else ("row", row_idx)
+                        )
+                        area = int(crop.shape[0] * crop.shape[1])
+                        prev = bucket_best_crop.get(bkey)
+                        if prev is None or area > prev[0]:
+                            # Copy slice so full video frame buffer can be garbage-collected.
+                            bucket_best_crop[bkey] = (area, crop.copy())
+                        player_row_buckets.append((row_idx, bkey))
 
             if has_ball:
                 ball_i = len(parsed_dets)
@@ -636,8 +659,28 @@ def extract_clip(
                 }
             )
             num_frames += 1
+            if num_frames % 100 == 0:
+                elapsed_p2 = max(1e-6, time.monotonic() - pass2_t0)
+                rate = num_frames / elapsed_p2
+                denom = total_frames if total_frames > 0 else "?"
+                print(
+                    f"[{clip_id}] Pass 2: {num_frames}/{denom} frame ({rate:.1f} fps)",
+                    flush=True,
+                )
     finally:
         cap.release()
+
+    if classifier is not None and bucket_best_crop:
+        bucket_keys = list(bucket_best_crop.keys())
+        unique_crops = [bucket_best_crop[k][1] for k in bucket_keys]
+        print(
+            f"[{clip_id}] Klasifikasi tim batch: {len(unique_crops)} crop unik...",
+            flush=True,
+        )
+        preds = classifier.predict(unique_crops)
+        key_to_team = {k: int(p) for k, p in zip(bucket_keys, preds)}
+        for row_idx, bkey in player_row_buckets:
+            rows[row_idx]["raw_team_id"] = key_to_team[bkey]
 
     tracks_df = pd.DataFrame(rows, columns=TRACK_COLUMNS)
     ball_mask = tracks_df["entity_type"] == "ball"
@@ -698,6 +741,11 @@ def extract_clip(
         )
 
     valid_pct = (100.0 * valid_h_frames / num_frames) if num_frames > 0 else 0.0
+    print(
+        f"[{clip_id}] Selesai: {num_frames} frame, homografi {valid_pct:.1f}%, "
+        f"{len(events_df)} event ({time.monotonic() - clip_t0:.1f}s)",
+        flush=True,
+    )
     return ClipExtractionSummary(
         clip_id=clip_id,
         status="processed",

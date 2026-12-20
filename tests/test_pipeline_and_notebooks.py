@@ -957,3 +957,32 @@ def test_yolo_broadcast_detector_supervision_031_trackers_fallback(
     monkeypatch.setitem(sys.modules, "trackers", None)
     with pytest.raises(ImportError, match="trackers"):
         ft.YoloBroadcastDetector(config, device="cpu")
+
+
+def test_extract_clip_batches_team_predict_once_per_clip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import football_tracker.pipeline as pipeline_mod
+
+    config = PipelineConfig(drive_root=tmp_path)
+    config.ensure_directories()
+    clip_path = config.input_clips_dir / "batch_pred.mp4"
+    _make_dummy_video(clip_path, num_frames=12, fps=25.0)
+
+    predict_calls: list[int] = []
+    orig_predict = pipeline_mod.TeamClassifier.predict
+
+    def spy_predict(self, crops_bgr):
+        predict_calls.append(len(crops_bgr))
+        return orig_predict(self, crops_bgr)
+
+    monkeypatch.setattr(pipeline_mod.TeamClassifier, "predict", spy_predict)
+    det = _PlayerBoxDetector(config.pitch)
+    summary = ft.extract_clip(
+        clip_path, config, detector=det, team_classifier_method="hsv", write_qa_video=False
+    )
+    assert len(predict_calls) == 1
+    assert predict_calls[0] == 2  # 2 tracked outfield players in one 2s bucket
+    tracks_df = ft.load_tracks(summary.tracks_path)
+    player_teams = tracks_df[tracks_df["entity_type"] == "player"]["raw_team_id"].unique()
+    assert set(player_teams).issubset({0, 1}) and len(player_teams) == 2
