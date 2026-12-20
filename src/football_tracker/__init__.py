@@ -36,6 +36,16 @@ from football_tracker.metadata import (
     render_team_swatches,
     upsert_clip_metadata,
 )
+from football_tracker.pipeline import (
+    ClipExtractionSummary,
+    FrameDetectorProtocol,
+    YoloBroadcastDetector,
+    detect_device,
+    download_starter_assets,
+    export_filtered_event_highlights,
+    extract_clip,
+    run_batch_extraction,
+)
 from football_tracker.team import (
     AttackDirectionInference,
     TeamClassifier,
@@ -89,6 +99,14 @@ __all__ = [
     "normalize_events_with_metadata",
     "render_team_swatches",
     "upsert_clip_metadata",
+    "ClipExtractionSummary",
+    "FrameDetectorProtocol",
+    "YoloBroadcastDetector",
+    "detect_device",
+    "download_starter_assets",
+    "export_filtered_event_highlights",
+    "extract_clip",
+    "run_batch_extraction",
     "AttackDirectionInference",
     "TeamClassifier",
     "assign_goalkeeper_teams",
