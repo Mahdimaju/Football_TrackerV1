@@ -10,6 +10,12 @@ from football_tracker.homography import (
     estimate_homography,
     project_points,
 )
+from football_tracker.team import (
+    AttackDirectionInference,
+    TeamClassifier,
+    assign_goalkeeper_teams,
+    infer_clip_attack_direction,
+)
 from football_tracker.trajectory import (
     TRACK_COLUMNS,
     clean_ball_trajectory,
@@ -29,6 +35,10 @@ __all__ = [
     "HomographySmoother",
     "estimate_homography",
     "project_points",
+    "AttackDirectionInference",
+    "TeamClassifier",
+    "assign_goalkeeper_teams",
+    "infer_clip_attack_direction",
     "TRACK_COLUMNS",
     "clean_ball_trajectory",
     "load_tracks",
