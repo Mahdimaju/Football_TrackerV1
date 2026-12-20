@@ -1,5 +1,6 @@
 ultralytics>=8.3.0
 supervision>=0.25.0
+trackers>=0.1.0
 transformers>=4.40.0
 umap-learn>=0.5.7
 gdown>=5.1.0

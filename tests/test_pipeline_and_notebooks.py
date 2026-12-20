@@ -769,6 +769,7 @@ def test_notebook_review_fixes_and_nb2_group_by_team_plots(tmp_path: Path) -> No
     nb1 = nbformat.read(NB1_PATH, as_version=4)
     nb1_text = "\n".join(c.source for c in nb1.cells)
     assert "opencv-python-headless" not in nb1_text
+    assert "trackers" in nb1_text
     assert "rglob" in nb1_text
     assert ".lower() == '.mp4'" in nb1_text or '.lower() == ".mp4"' in nb1_text
 
@@ -857,3 +858,102 @@ def test_notebook_review_fixes_and_nb2_group_by_team_plots(tmp_path: Path) -> No
             sys.modules.pop("IPython.display", None)
         else:
             sys.modules["IPython.display"] = orig_ipython_display
+
+
+def test_yolo_broadcast_detector_supervision_031_trackers_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """supervision >= 0.31 removes sv.ByteTrack and renames OverlapFilter.NONE -> KEEP_ALL."""
+    config = PipelineConfig(drive_root=tmp_path)
+    config.ensure_directories()
+    for name in STARTER_WEIGHTS:
+        (config.weights_dir / name).write_bytes(b"pt")
+
+    class _FakeDetections:
+        def __init__(self, xyxy, class_id=None, confidence=None, tracker_id=None):
+            self.xyxy = np.asarray(xyxy, dtype=np.float32).reshape(-1, 4)
+            self.class_id = None if class_id is None else np.asarray(class_id)
+            self.confidence = None if confidence is None else np.asarray(confidence, dtype=np.float32)
+            self.tracker_id = None if tracker_id is None else np.asarray(tracker_id)
+
+        def __len__(self):
+            return len(self.xyxy)
+
+        def __getitem__(self, mask):
+            return _FakeDetections(
+                self.xyxy[mask],
+                None if self.class_id is None else self.class_id[mask],
+                None if self.confidence is None else self.confidence[mask],
+                None if self.tracker_id is None else self.tracker_id[mask],
+            )
+
+        @classmethod
+        def from_ultralytics(cls, result):
+            return result
+
+    slicer_seen: dict = {}
+
+    class _FakeSlicer:
+        def __init__(self, callback, slice_wh, overlap_filter=None):
+            slicer_seen["overlap_filter"] = overlap_filter
+
+        def __call__(self, frame):
+            return _FakeDetections([])
+
+    tracker_calls: list[str] = []
+
+    class _FakeByteTrackTracker:
+        def __init__(self, minimum_consecutive_frames=3):
+            tracker_calls.append(f"init:{minimum_consecutive_frames}")
+
+        def update(self, dets):
+            tracker_calls.append("update")
+            return _FakeDetections(
+                [[10, 0, 20, 20], [20, 0, 30, 20]],
+                class_id=[2, 2],
+                confidence=[0.8, 0.9],
+                tracker_id=[-1, 42],
+            )
+
+    class _FakeYOLO:
+        def __init__(self, path: str):
+            pass
+
+        def predict(self, *args, **kwargs):
+            return [
+                _FakeDetections(
+                    [[10, 0, 20, 20], [20, 0, 30, 20]],
+                    class_id=[2, 2],
+                    confidence=[0.8, 0.9],
+                )
+            ]
+
+    # supervision >= 0.31: NO ByteTrack attribute, OverlapFilter.KEEP_ALL instead of NONE
+    fake_sv = types.SimpleNamespace(
+        Detections=_FakeDetections,
+        InferenceSlicer=_FakeSlicer,
+        OverlapFilter=types.SimpleNamespace(KEEP_ALL="keep_all"),
+    )
+    monkeypatch.setitem(sys.modules, "ultralytics", types.SimpleNamespace(YOLO=_FakeYOLO))
+    monkeypatch.setitem(sys.modules, "supervision", fake_sv)
+    monkeypatch.setitem(
+        sys.modules,
+        "trackers",
+        types.SimpleNamespace(ByteTrackTracker=_FakeByteTrackTracker),
+    )
+
+    det = ft.YoloBroadcastDetector(config, device="cpu")
+    assert slicer_seen["overlap_filter"] == "keep_all"
+    people = det._detect_people(np.zeros((100, 100, 3), dtype=np.uint8))
+    assert len(people) == 1 and people[0]["track_id"] == 42
+    det.reset()
+    assert tracker_calls == [
+        f"init:{config.tracker_min_consecutive_frames}",
+        "update",
+        f"init:{config.tracker_min_consecutive_frames}",
+    ]
+
+    # Clear ImportError message when trackers package is missing under supervision >= 0.31
+    monkeypatch.setitem(sys.modules, "trackers", None)
+    with pytest.raises(ImportError, match="trackers"):
+        ft.YoloBroadcastDetector(config, device="cpu")

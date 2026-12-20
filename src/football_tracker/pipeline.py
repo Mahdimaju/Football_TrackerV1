@@ -114,6 +114,26 @@ def download_starter_assets(
     return assets
 
 
+def _create_bytetrack(sv: Any, min_consecutive_frames: int) -> tuple[Any, str]:
+    """Instantiate ByteTrack across supervision <0.31 (sv.ByteTrack) and >=0.31 (trackers)."""
+    if hasattr(sv, "ByteTrack"):
+        return (
+            sv.ByteTrack(minimum_consecutive_frames=min_consecutive_frames),
+            "update_with_detections",
+        )
+    try:
+        from trackers import ByteTrackTracker
+    except ImportError as exc:
+        raise ImportError(
+            "supervision >= 0.31 removed sv.ByteTrack; install the 'trackers' package "
+            "(`pip install trackers`)."
+        ) from exc
+    return (
+        ByteTrackTracker(minimum_consecutive_frames=min_consecutive_frames),
+        "update",
+    )
+
+
 class YoloBroadcastDetector:
     """YOLO + ByteTrack + sliced ball detector for broadcast football clips."""
 
@@ -136,8 +156,8 @@ class YoloBroadcastDetector:
         self._ball_model = YOLO(str(ball_w))
         self._pitch_model = YOLO(str(pitch_w))
 
-        self._tracker = sv.ByteTrack(
-            minimum_consecutive_frames=config.tracker_min_consecutive_frames
+        self._tracker, self._tracker_update_method = _create_bytetrack(
+            sv, config.tracker_min_consecutive_frames
         )
         self._prev_ball_xy: np.ndarray | None = None
         self._slicer = self._build_ball_slicer()
@@ -161,15 +181,23 @@ class YoloBroadcastDetector:
 
         kwargs: dict[str, Any] = {"callback": _slice_callback, "slice_wh": slice_wh}
         params = inspect.signature(sv.InferenceSlicer.__init__).parameters
-        if "overlap_filter" in params and hasattr(sv, "OverlapFilter"):
-            kwargs["overlap_filter"] = sv.OverlapFilter.NONE
-        elif "overlap_filter_strategy" in params and hasattr(sv, "OverlapFilter"):
-            kwargs["overlap_filter_strategy"] = sv.OverlapFilter.NONE
+        overlap_enum = getattr(sv, "OverlapFilter", None)
+        no_filter = (
+            getattr(overlap_enum, "KEEP_ALL", None)
+            or getattr(overlap_enum, "NONE", None)
+            if overlap_enum is not None
+            else None
+        )
+        if no_filter is not None:
+            if "overlap_filter" in params:
+                kwargs["overlap_filter"] = no_filter
+            elif "overlap_filter_strategy" in params:
+                kwargs["overlap_filter_strategy"] = no_filter
         return sv.InferenceSlicer(**kwargs)
 
     def reset(self) -> None:
-        self._tracker = self._sv.ByteTrack(
-            minimum_consecutive_frames=self.config.tracker_min_consecutive_frames
+        self._tracker, self._tracker_update_method = _create_bytetrack(
+            self._sv, self.config.tracker_min_consecutive_frames
         )
         self._prev_ball_xy = None
 
@@ -245,7 +273,7 @@ class YoloBroadcastDetector:
             return []
 
         keep = np.isin(dets.class_id, list(allowed))
-        tracked = self._tracker.update_with_detections(dets[keep])
+        tracked = getattr(self._tracker, self._tracker_update_method)(dets[keep])
         if len(tracked) == 0 or tracked.tracker_id is None or tracked.class_id is None:
             return []
 
