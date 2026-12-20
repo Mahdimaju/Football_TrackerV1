@@ -552,3 +552,363 @@ def test_gentle_low_speed_pass_throw_in_empty_net_shot_and_trailing_outage():
     with pytest.raises(ValueError, match="Missing required track columns"):
         extract_clip_events(pd.DataFrame([{"frame_idx": 0}]), clip_id="bad_cols", fps=25.0)
 
+
+def test_close_bystander_within_1m_and_friction_slowing_pass_no_false_interception():
+    # 1. Fast pass (25 m/s) zips 0.8m past an opposing defender straight to a teammate
+    ball_fast = (
+        [(40.0, 34.0)] * 5
+        + [(40.0 + (i + 1) * 1.0, 34.0) for i in range(20)]
+        + [(60.0, 34.0)] * 5
+    )
+    players_fast = [
+        (1, "player", 0, 40.0, 34.0),
+        (2, "player", 0, 60.0, 34.0),
+        (9, "player", 1, 50.0, 33.2),  # 0.8m off pass line (<= 1.0m)
+    ]
+    ev_fast = extract_clip_events(_build_synthetic_clip(ball_fast, players_fast), clip_id="close_byst", fps=25.0)
+    assert len(ev_fast) == 1
+    assert ev_fast.iloc[0]["event_type"] == "pass_completed"
+    assert ev_fast.iloc[0]["passer_track_id"] == 1
+    assert ev_fast.iloc[0]["receiver_track_id"] == 2
+
+    # 2. Long pass gradually decelerating by natural grass friction (25 -> 11 m/s) passing 1.8m from bystander
+    pos_x = 30.0
+    flight_fric = []
+    for i in range(28):
+        step = max(0.44, 1.0 - i * 0.022)  # 25 m/s smoothly down to 11 m/s
+        pos_x += step
+        flight_fric.append((pos_x, 34.0))
+    ball_fric = [(30.0, 34.0)] * 5 + flight_fric + [(pos_x, 34.0)] * 5
+    players_fric = [
+        (1, "player", 0, 30.0, 34.0),
+        (2, "player", 0, pos_x, 34.0),
+        (9, "player", 1, flight_fric[18][0], 32.2),  # bystander 1.8m off line where speed < 0.6 * peak
+    ]
+    ev_fric = extract_clip_events(_build_synthetic_clip(ball_fric, players_fric), clip_id="fric_byst", fps=25.0)
+    assert len(ev_fric) == 1
+    assert ev_fric.iloc[0]["event_type"] == "pass_completed"
+    assert ev_fric.iloc[0]["receiver_track_id"] == 2
+
+    # 3. Clip ends mid-flight while fast ball passes 0.8m from a bystander -> unresolved, NOT false pass
+    ball_cut = [(40.0, 34.0)] * 5 + [(40.0 + (i + 1) * 1.0, 34.0) for i in range(10)]
+    players_cut = [
+        (1, "player", 0, 40.0, 34.0),
+        (9, "player", 1, 50.0, 33.2),
+    ]
+    ev_cut = extract_clip_events(_build_synthetic_clip(ball_cut, players_cut), clip_id="cut_byst", fps=25.0)
+    assert len(ev_cut) == 1
+    assert ev_cut.iloc[0]["event_type"] == "unresolved"
+    assert ev_cut.iloc[0]["quality_flag"] == "low"
+
+
+def test_in_bounds_wing_pass_near_touchline_not_aborted_while_oob_cross_exits():
+    # 1. Live in-bounds wing pass running near touchline (y = 0.9..0.6 for several frames before receiver) completes
+    ball_wing = (
+        [(35.0, 1.5)] * 5
+        + [(35.0 + (i + 1) * 1.0, 1.5 - (i + 1) * (0.9 / 20.0)) for i in range(20)]
+        + [(55.0, 0.6)] * 5
+    )
+    players_wing = [
+        (1, "player", 0, 35.0, 1.5),
+        (2, "player", 0, 55.0, 0.6),
+    ]
+    ev_wing = extract_clip_events(_build_synthetic_clip(ball_wing, players_wing), clip_id="wing_ok", fps=25.0)
+    assert len(ev_wing) == 1
+    assert ev_wing.iloc[0]["event_type"] == "pass_completed"
+    assert ev_wing.iloc[0]["receiver_track_id"] == 2
+    assert ev_wing.iloc[0]["quality_flag"] == "high"
+
+    # 2. Pass crossing y <= 0.0 while a defender stands near touchline -> boundary exit (receiver_track_id == -1)
+    ball_cross = (
+        [(40.0, 6.0)] * 5
+        + [(40.0 + (i + 1) * 0.5, 6.0 - (i + 1) * 0.9) for i in range(8)]  # reaches y = -0.3 on i=6, -1.2 on i=7
+    )
+    players_cross = [
+        (1, "player", 0, 40.0, 6.0),
+        (7, "player", 1, 43.5, 0.4),  # standing near touchline inside pitch
+    ]
+    ev_cross = extract_clip_events(_build_synthetic_clip(ball_cross, players_cross), clip_id="oob_cross", fps=25.0)
+    assert len(ev_cross) == 1
+    assert ev_cross.iloc[0]["event_type"] == "pass_incomplete"
+    assert ev_cross.iloc[0]["receiver_track_id"] == -1
+
+    # 3. Pass heading toward touchline that disappears into a long outage at y=0.7m -> pass_incomplete (1m margin on outage)
+    ball_oob_outage = (
+        [(40.0, 8.0)] * 5
+        + [(40.0 + (i + 1) * 0.4, 8.0 - (i + 1) * 0.9125) for i in range(8)]  # ends at y = 0.70
+        + [(np.nan, np.nan)] * 10
+    )
+    players_oob_outage = [(1, "player", 0, 40.0, 8.0)]
+    ev_oob_out = extract_clip_events(
+        _build_synthetic_clip(ball_oob_outage, players_oob_outage), clip_id="oob_outage", fps=25.0
+    )
+    assert len(ev_oob_out) == 1
+    assert ev_oob_out.iloc[0]["event_type"] == "pass_incomplete"
+    assert ev_oob_out.iloc[0]["receiver_track_id"] == -1
+
+
+def test_sprinting_dribble_reacquires_without_stale_flight():
+    # Player sprints at 7.0 m/s, nudges ball 1.2m ahead at 10 m/s, catches back up at 6.5 m/s, then passes at frame 20
+    fps = 25.0
+    rows = []
+    # Frames 0..4: running start at 6.0 m/s (0.24 m/frame)
+    px, bx = 30.0, 30.3
+    for f in range(5):
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": bx, "y_raw": 34.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 1, "raw_team_id": 0, "x_raw": px, "y_raw": 34.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 24.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        px += 0.24
+        bx += 0.24
+    # Frames 5..7: heavy dribble touch (ball 10 m/s = 0.40/f, player 6.5 m/s = 0.26/f -> sep_speed = 3.5 m/s >= 2.5!)
+    for f in range(5, 8):
+        px += 0.26
+        bx += 0.40
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": bx, "y_raw": 34.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 1, "raw_team_id": 0, "x_raw": px, "y_raw": 34.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 24.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+    # Frames 8..19: player sprints at 7.5 m/s (0.30/f) catching ball rolling at 6.5 m/s (0.26/f -> still > 5.0 m/s!)
+    for f in range(8, 20):
+        px += 0.30
+        bx += 0.26
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": bx, "y_raw": 34.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 1, "raw_team_id": 0, "x_raw": px, "y_raw": 34.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 24.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+    pass_start_x = bx
+    # Frames 20..31: actual pass from (pass_start_x, 34) to teammate at (52, 24)
+    for i in range(12):
+        f = 20 + i
+        cur_bx = pass_start_x + (i + 1) * ((52.0 - pass_start_x) / 12.0)
+        cur_by = 34.0 - (i + 1) * (10.0 / 12.0)
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": cur_bx, "y_raw": cur_by, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 1, "raw_team_id": 0, "x_raw": px, "y_raw": 34.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 24.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+    for f in range(32, 37):
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": 52.0, "y_raw": 24.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 24.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+
+    ev = extract_clip_events(pd.DataFrame(rows), clip_id="sprint_dribble", fps=fps)
+    assert len(ev) == 1
+    assert ev.iloc[0]["event_type"] == "pass_completed"
+    # Release must be from frame 19 (after sprint re-acquisition), NOT stale frame 4!
+    assert ev.iloc[0]["start_frame"] == 19
+    assert np.isclose(ev.iloc[0]["x_start_raw"], pass_start_x, atol=0.2)
+
+
+def test_stopped_through_ball_and_near_parallel_byline_cross_and_corner_not_shots():
+    # 1. Through-ball rolling to a halt at x=96m (outside goal mouth corridor) must be unresolved, NOT shot
+    steps = [1.2, 1.1, 1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.05]
+    x = 88.15
+    flight_tb = []
+    for s in steps:
+        x += s
+        flight_tb.append((x, 34.0))
+    ball_tb = [(88.15, 34.0)] * 5 + flight_tb + [(x, 34.0)] * 12  # stops at x=96.0
+    players_tb = [(1, "player", 0, 88.15, 34.0)]
+    ev_tb = extract_clip_events(_build_synthetic_clip(ball_tb, players_tb), clip_id="through_ball", fps=25.0)
+    assert len(ev_tb) == 1
+    assert ev_tb.iloc[0]["event_type"] == "unresolved"
+    assert ev_tb.iloc[0]["quality_flag"] == "low"
+
+    # 2. Near-parallel byline cross (101, 10) -> (102, 34) caught by opposing GK is pass_incomplete, NOT shot
+    ball_cross = (
+        [(101.0, 10.0)] * 5
+        + [(101.0 + (i + 1) * (1.0 / 15.0), 10.0 + (i + 1) * (24.0 / 15.0)) for i in range(15)]
+        + [(102.0, 34.0)] * 5
+    )
+    players_cross = [(1, "player", 0, 101.0, 10.0), (9, "goalkeeper", 1, 102.0, 34.0)]
+    ev_cross = extract_clip_events(_build_synthetic_clip(ball_cross, players_cross), clip_id="byline_cross", fps=25.0)
+    assert len(ev_cross) == 1
+    assert ev_cross.iloc[0]["event_type"] == "pass_incomplete"
+
+    # 3. In-swinging corner (104.0, 0.5) -> (104.5, 34.0) caught by opposing GK is pass_incomplete + restart_corner, NOT shot
+    ball_inswing = (
+        [(104.0, 0.5)] * 16
+        + [(104.0 + (i + 1) * (0.5 / 15.0), 0.5 + (i + 1) * (33.5 / 15.0)) for i in range(15)]
+        + [(104.5, 34.0)] * 5
+    )
+    players_inswing = [(1, "player", 0, 104.0, 0.5), (9, "goalkeeper", 1, 104.5, 34.0)]
+    ev_corner = extract_clip_events(_build_synthetic_clip(ball_inswing, players_inswing), clip_id="inswing", fps=25.0)
+    assert len(ev_corner) == 1
+    assert ev_corner.iloc[0]["event_type"] == "pass_incomplete"
+    assert ev_corner.iloc[0]["play_context"] == "restart_corner"
+    assert bool(ev_corner.iloc[0]["is_restart"]) is True
+
+
+def test_jittered_free_kick_dwell_and_oob_from_frame_zero_throw_in():
+    # 1. Free kick at (52.5, 34.0) for 42 frames with +-0.15m homography jitter (3.75 m/s frame-to-frame!) + 1 wind-up frame
+    rng = np.random.default_rng(7)
+    jitter_hold = [
+        (52.5 + float(rng.uniform(-0.15, 0.15)), 34.0 + float(rng.uniform(-0.15, 0.15)))
+        for _ in range(42)
+    ]
+    jitter_hold[-1] = (52.75, 34.05)  # 0.25m wind-up nudge on release frame
+    ball_fk = (
+        jitter_hold
+        + [(52.75 + (i + 1) * 1.2, 34.05 + (i + 1) * 0.3) for i in range(12)]
+        + [(67.15, 37.65)] * 5
+    )
+    players_fk = [(1, "player", 0, 52.5, 34.0), (2, "player", 0, 67.15, 37.65)]
+    ev_fk = extract_clip_events(_build_synthetic_clip(ball_fk, players_fk), clip_id="jitter_fk", fps=25.0)
+    assert len(ev_fk) == 1
+    assert ev_fk.iloc[0]["play_context"] == "restart_other"
+    assert bool(ev_fk.iloc[0]["is_restart"]) is True
+
+    # 2. Throw-in taker walking outside touchline (y = -0.5) from frame 0 at 1.5 m/s for 1.2s, releasing from (50, -0.5)
+    fps = 25.0
+    rows = []
+    for f in range(30):
+        bx = 48.2 + f * 0.06  # 1.5 m/s along y=-0.5 -> dwell_s < 0.5s, but OOB for 1.16s >= 1.0s!
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": bx, "y_raw": -0.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 1, "raw_team_id": 0, "x_raw": bx, "y_raw": -0.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 11.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+    sx = 48.2 + 29 * 0.06
+    for i in range(12):
+        f = 30 + i
+        cur_bx = sx + (i + 1) * ((52.0 - sx) / 12.0)
+        cur_by = -0.5 + (i + 1) * (12.0 / 12.0)
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": cur_bx, "y_raw": cur_by, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 1, "raw_team_id": 0, "x_raw": sx, "y_raw": -0.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 11.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+    for f in range(42, 47):
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": 52.0, "y_raw": 11.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 11.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+
+    ev_oob_ti = extract_clip_events(pd.DataFrame(rows), clip_id="oob_ti", fps=fps)
+    assert len(ev_oob_ti) == 1
+    assert ev_oob_ti.iloc[0]["event_type"] == "pass_completed"
+    assert ev_oob_ti.iloc[0]["play_context"] == "restart_throw_in"
+    assert bool(ev_oob_ti.iloc[0]["is_restart"]) is True
+
+    # 3. Ball OOB along y=-0.5 for 1.1s then steps inside y=0.5 one frame before release -> still restart_throw_in
+    rows_step_in = []
+    for f in range(28):
+        bx = 48.0 + f * 0.06  # 1.5 m/s along y=-0.5
+        rows_step_in.append({"frame_idx": f, "time_s": f / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": bx, "y_raw": -0.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows_step_in.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 1, "raw_team_id": 0, "x_raw": bx, "y_raw": -0.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows_step_in.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 12.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+    sx2 = 48.0 + 27 * 0.06
+    # Frame 28: steps inside pitch to y=0.5 (in-bounds!) just before releasing on frame 29
+    rows_step_in.append({"frame_idx": 28, "time_s": 28 / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": sx2, "y_raw": 0.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+    rows_step_in.append({"frame_idx": 28, "time_s": 28 / fps, "entity_type": "player", "track_id": 1, "raw_team_id": 0, "x_raw": sx2, "y_raw": 0.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+    rows_step_in.append({"frame_idx": 28, "time_s": 28 / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 12.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+    for i in range(12):
+        f = 29 + i
+        cur_bx = sx2 + (i + 1) * ((52.0 - sx2) / 12.0)
+        cur_by = 0.5 + (i + 1) * (11.5 / 12.0)
+        rows_step_in.append({"frame_idx": f, "time_s": f / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": cur_bx, "y_raw": cur_by, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows_step_in.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 1, "raw_team_id": 0, "x_raw": sx2, "y_raw": 0.5, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows_step_in.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 12.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+    for f in range(41, 46):
+        rows_step_in.append({"frame_idx": f, "time_s": f / fps, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": 52.0, "y_raw": 12.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+        rows_step_in.append({"frame_idx": f, "time_s": f / fps, "entity_type": "player", "track_id": 2, "raw_team_id": 0, "x_raw": 52.0, "y_raw": 12.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.9, "homography_valid": True, "is_interpolated": False})
+    ev_step_in = extract_clip_events(pd.DataFrame(rows_step_in), clip_id="oob_step_in", fps=fps)
+    assert len(ev_step_in) == 1
+    assert ev_step_in.iloc[0]["event_type"] == "pass_completed"
+    assert ev_step_in.iloc[0]["play_context"] == "restart_throw_in"
+    assert bool(ev_step_in.iloc[0]["is_restart"]) is True
+
+
+def test_one_touch_deflected_wall_pass_emits_both_passes():
+    # P1 (40, 34) passes to P2 (55, 34); P2 immediately 1-touch deflects 90 deg to P3 (55, 20) with zero dwell
+    ball = (
+        [(40.0, 34.0)] * 5
+        + [(40.0 + (i + 1) * 1.0, 34.0) for i in range(15)]  # frames 5..19 -> arrives at (55, 34) on frame 19
+        + [(55.0, 34.0 - (i + 1) * 1.0) for i in range(14)]  # frames 20..33 -> immediately flies up to (55, 20)
+        + [(55.0, 20.0)] * 5
+    )
+    players = [
+        (1, "player", 0, 40.0, 34.0),
+        (2, "player", 0, 55.0, 34.0),
+        (3, "player", 0, 55.0, 20.0),
+    ]
+    ev = extract_clip_events(_build_synthetic_clip(ball, players), clip_id="wall_pass", fps=25.0)
+    assert len(ev) == 2
+    assert list(ev["event_type"]) == ["pass_completed", "pass_completed"]
+    assert list(ev["passer_track_id"]) == [1, 2]
+    assert list(ev["receiver_track_id"]) == [2, 3]
+    # Pass 1 ends at contact frame 19 (55, 34); Pass 2 starts at contact frame 19 (55, 34) and ends at (55, 20)
+    assert ev.iloc[0]["end_frame"] == 19
+    assert np.isclose(ev.iloc[0]["x_end_raw"], 55.0, atol=0.1)
+    assert np.isclose(ev.iloc[0]["y_end_raw"], 34.0, atol=0.1)
+    assert ev.iloc[1]["start_frame"] == 19
+    assert np.isclose(ev.iloc[1]["x_start_raw"], 55.0, atol=0.1)
+    assert np.isclose(ev.iloc[1]["y_start_raw"], 34.0, atol=0.1)
+    assert np.isclose(ev.iloc[1]["x_end_raw"], 55.0, atol=0.1)
+    assert np.isclose(ev.iloc[1]["y_end_raw"], 20.0, atol=0.1)
+
+    # 2. One-touch deflection contacted at 1.2m offset from P2 (purely deflected, never <= 1.0m)
+    players_off = [
+        (1, "player", 0, 40.0, 34.0),
+        (2, "player", 0, 55.0, 35.2),  # 1.2m from contact point (55.0, 34.0)
+        (3, "player", 0, 55.0, 20.0),
+    ]
+    ev_off = extract_clip_events(_build_synthetic_clip(ball, players_off), clip_id="wall_off", fps=25.0)
+    assert len(ev_off) == 2
+    assert list(ev_off["event_type"]) == ["pass_completed", "pass_completed"]
+    assert list(ev_off["passer_track_id"]) == [1, 2]
+    assert list(ev_off["receiver_track_id"]) == [2, 3]
+    assert ev_off.iloc[0]["end_frame"] == 19
+    assert np.isclose(ev_off.iloc[0]["y_end_raw"], 34.0, atol=0.1)
+    assert ev_off.iloc[1]["start_frame"] == 19
+    assert np.isclose(ev_off.iloc[1]["y_start_raw"], 34.0, atol=0.1)
+
+
+def test_minor_guards_np_bool_fps_duplicate_ball_missing_optional_cols_single_frame_shuffled_and_walkback_gap():
+    ball = (
+        [(50.0, 34.0)] * 5
+        + [(50.0 + (i + 1) * 1.0, 34.0) for i in range(12)]
+        + [(62.0, 34.0)] * 5
+    )
+    players = [(1, "player", 0, 50.0, 34.0), (2, "player", 0, 62.0, 34.0)]
+    base_df = _build_synthetic_clip(ball, players)
+
+    # 1. np.bool_ fps rejected
+    with pytest.raises(ValueError):
+        extract_clip_events(base_df, clip_id="npbool", fps=np.bool_(True))
+
+    # 2. Shuffled row order and missing optional columns (time_s, is_interpolated, conf) yield identical result
+    minimal_shuffled = (
+        base_df.drop(columns=["time_s", "is_interpolated", "conf"])
+        .sample(frac=1.0, random_state=42)
+        .reset_index(drop=True)
+    )
+    ev_base = extract_clip_events(base_df, clip_id="dup", fps=25.0)
+    ev_shuf = extract_clip_events(minimal_shuffled, clip_id="dup", fps=25.0)
+    assert len(ev_shuf) == 1
+    assert ev_shuf.iloc[0]["event_type"] == ev_base.iloc[0]["event_type"]
+    assert ev_shuf.iloc[0]["start_frame"] == ev_base.iloc[0]["start_frame"]
+    assert np.isclose(ev_shuf.iloc[0]["start_time_s"], ev_base.iloc[0]["start_time_s"])
+
+    # 3. Duplicate ball rows on same frame prefer non-interpolated then highest conf
+    noisy_dupes = pd.DataFrame([
+        {"frame_idx": 10, "time_s": 10 / 25.0, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": 99.0, "y_raw": 1.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.99, "homography_valid": True, "is_interpolated": True},
+        {"frame_idx": 10, "time_s": 10 / 25.0, "entity_type": "ball", "track_id": -1, "raw_team_id": -1, "x_raw": 5.0, "y_raw": 1.0, "px_x": 0.0, "px_y": 0.0, "conf": 0.10, "homography_valid": True, "is_interpolated": False},
+    ])
+    ev_dupe = extract_clip_events(pd.concat([noisy_dupes, base_df], ignore_index=True), clip_id="dupe", fps=25.0)
+    assert len(ev_dupe) == 1
+    assert ev_dupe.iloc[0]["event_type"] == "pass_completed"
+    assert ev_dupe.iloc[0]["quality_flag"] == "high"
+
+    # 4. Single-frame clip returns empty DataFrame with exact schema
+    single = base_df[base_df["frame_idx"] == 0]
+    ev_single = extract_clip_events(single, clip_id="one", fps=25.0)
+    assert ev_single.empty
+    assert list(ev_single.columns) == RAW_EVENT_COLUMNS
+
+    # 5. Gentle 3.5 m/s pass with a 1-frame missing-ball gap during initial separation still walks back to frame 4
+    ball_gap_walk = (
+        [(50.0, 34.0)] * 5
+        + [(50.0 + (i + 1) * 0.14, 34.0) for i in range(29)]
+        + [(54.06, 34.0)] * 5
+    )
+    ball_gap_walk[10] = (np.nan, np.nan)  # 1-frame dropout inside slow separation
+    ev_gw = extract_clip_events(
+        _build_synthetic_clip(ball_gap_walk, [(1, "player", 0, 50.0, 34.0), (2, "player", 0, 54.06, 34.0)]),
+        clip_id="gw",
+        fps=25.0,
+    )
+    assert len(ev_gw) == 1
+    assert ev_gw.iloc[0]["event_type"] == "pass_completed"
+    assert ev_gw.iloc[0]["start_frame"] == 4
+
+

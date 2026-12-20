@@ -67,12 +67,19 @@ _GOAL_CORRIDOR_HALF_Y_M = 10.0
 _GOAL_LINE_VECTOR_HALF_Y_M = 6.0
 _SHOT_ENDLINE_PROXIMITY_M = 10.0
 _SHOT_MIN_COS_SIM = 0.5
+_SHOT_MIN_NORMAL_RATIO = 0.35
 _SHOT_MIN_TRAVEL_M = 1.5
 _TOUCHLINE_EXIT_MARGIN_M = 1.0
 _RECEPTION_CLOSE_CONTROL_M = 1.0
+_RECEPTION_CLOSE_CONTROL_SEP_MPS = 2.0
+_RECEPTION_MATCHED_PACE_SEP_MPS = 1.5
+_RECEPTION_DECEL_RADIUS_M = 1.5
+_RECEPTION_DECEL_RATIO = 0.55
 _RECEPTION_DEFLECTION_COS = float(np.cos(np.radians(30.0)))
 _SLOW_RELEASE_SEP_MPS = 1.5
 _GOAL_MOUTH_STOP_SPEED_MPS = 2.0
+_RESTART_DWELL_RADIUS_M = 0.5
+_RESTART_WINDUP_MAX_M = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,19 +379,46 @@ def _classify_play_context(
     L = config.pitch.length_m
     W = config.pitch.width_m
 
-    # Measure pre-release stationary dwell duration (consecutive ball frames with speed < 1.0 m/s).
-    dwell_start_idx = start_ball_idx
+    # Measure pre-release stationary dwell using a spatial-radius plateau tolerant of jitter/wind-up.
+    dwell_radius_m = _RESTART_DWELL_RADIUS_M * max(config.restart_stationary_speed_mps, 1e-6)
+    anchor_idx = start_ball_idx
+    if start_ball_idx > 0:
+        prev_start = ball_frames[start_ball_idx - 1]
+        if (
+            (start_ball.frame_idx - prev_start.frame_idx - 1) <= config.max_flight_nan_frames
+            and np.isfinite(start_ball.speed_mps)
+            and start_ball.speed_mps >= config.restart_stationary_speed_mps
+            and float(np.hypot(start_ball.x - prev_start.x, start_ball.y - prev_start.y)) <= _RESTART_WINDUP_MAX_M
+        ):
+            anchor_idx = start_ball_idx - 1
+
+    anchor = ball_frames[anchor_idx]
+    dwell_start_idx = anchor_idx
     while dwell_start_idx > 0:
         curr = ball_frames[dwell_start_idx]
         prev = ball_frames[dwell_start_idx - 1]
         if (curr.frame_idx - prev.frame_idx - 1) > config.max_flight_nan_frames:
             break
-        if not np.isfinite(curr.speed_mps) or curr.speed_mps >= config.restart_stationary_speed_mps:
-            break
-        dwell_start_idx -= 1
-    dwell_s = (start_ball.frame_idx - ball_frames[dwell_start_idx].frame_idx) / fps
+        if float(np.hypot(prev.x - anchor.x, prev.y - anchor.y)) <= dwell_radius_m:
+            dwell_start_idx -= 1
+            continue
+        # Tolerate a single 1-frame homography jitter spike if the frame before it is back inside radius.
+        if dwell_start_idx >= 2:
+            prev2 = ball_frames[dwell_start_idx - 2]
+            if (
+                (curr.frame_idx - prev2.frame_idx - 1) <= config.max_flight_nan_frames
+                and float(np.hypot(prev2.x - anchor.x, prev2.y - anchor.y)) <= dwell_radius_m
+            ):
+                dwell_start_idx -= 2
+                continue
+        break
+    dwell_s = (
+        (start_ball.frame_idx - ball_frames[dwell_start_idx].frame_idx) / fps
+        if (anchor_idx == start_ball_idx or dwell_start_idx < anchor_idx)
+        else 0.0
+    )
 
-    # Locate the start of the local stationary / possession window to detect a preceding track/OOB gap.
+    # Locate the start of the local stationary / possession window to detect a preceding track gap.
     pre_idx = dwell_start_idx
     while pre_idx > 0:
         prev = ball_frames[pre_idx - 1]
@@ -405,9 +439,26 @@ def _classify_play_context(
             (ball_frames[pre_idx].frame_idx - ball_frames[pre_idx - 1].frame_idx - 1) / fps,
         )
 
+    # Detect contiguous out-of-bounds duration ending at start_ball_idx or within the local pre-release window.
+    oob_end_idx: int | None = None
+    if _is_out_of_bounds(start_ball.x, start_ball.y, L, W):
+        oob_end_idx = start_ball_idx
+    else:
+        lookback_limit = max(0, min(pre_idx - 1, start_ball_idx - max(config.min_possession_frames, 5)))
+        k = start_ball_idx - 1
+        while k >= 0:
+            if (ball_frames[k + 1].frame_idx - ball_frames[k].frame_idx - 1) > config.max_flight_nan_frames:
+                break
+            if k < lookback_limit and ball_frames[k].frame_idx < poss_start_frame - 1:
+                break
+            if _is_out_of_bounds(ball_frames[k].x, ball_frames[k].y, L, W):
+                oob_end_idx = k
+                break
+            k -= 1
+
     oob_gap_s = 0.0
-    if pre_idx > 0 and _is_out_of_bounds(ball_frames[pre_idx - 1].x, ball_frames[pre_idx - 1].y, L, W):
-        oob_start_idx = pre_idx - 1
+    if oob_end_idx is not None:
+        oob_start_idx = oob_end_idx
         while oob_start_idx > 0:
             prev = ball_frames[oob_start_idx - 1]
             curr = ball_frames[oob_start_idx]
@@ -416,7 +467,8 @@ def _classify_play_context(
             if not _is_out_of_bounds(prev.x, prev.y, L, W):
                 break
             oob_start_idx -= 1
-        oob_gap_s = (ball_frames[pre_idx].frame_idx - ball_frames[oob_start_idx].frame_idx) / fps
+        end_ref_idx = oob_end_idx if oob_end_idx == start_ball_idx else oob_end_idx + 1
+        oob_gap_s = max(0.0, (ball_frames[end_ref_idx].frame_idx - ball_frames[oob_start_idx].frame_idx) / fps)
 
     preceding_gap_s = max(missing_gap_s, oob_gap_s)
     has_edge_pause_or_gap = (
@@ -463,6 +515,13 @@ def _recent_flight_velocity(
     return end_ball.x - start_ball.x, end_ball.y - start_ball.y
 
 
+def _is_in_goal_corridor(x: float, y: float, gx: float, config: PipelineConfig) -> bool:
+    L = config.pitch.length_m
+    goal_y = config.pitch.width_m / 2.0
+    x_ok = (x >= L - _GOAL_CORRIDOR_X_M) if gx == L else (x <= _GOAL_CORRIDOR_X_M)
+    return x_ok and (goal_y - _GOAL_CORRIDOR_HALF_Y_M <= y <= goal_y + _GOAL_CORRIDOR_HALF_Y_M)
+
+
 def _is_shot(
     start_ball: _BallFrame,
     flight_frames: list[_BallFrame],
@@ -484,6 +543,9 @@ def _is_shot(
     if travel_dist < min(config.min_pass_distance_m, _SHOT_MIN_TRAVEL_M):
         return False
     if not np.isfinite(peak_speed_mps) or peak_speed_mps < config.release_speed_mps:
+        return False
+    # Guard against near-parallel byline crosses and in-swinging corners running parallel to the goal line.
+    if abs(dx_total) / travel_dist < _SHOT_MIN_NORMAL_RATIO:
         return False
 
     vx, vy = _recent_flight_velocity(start_ball, flight_frames)
@@ -510,13 +572,11 @@ def _is_shot(
         if cos_sim <= _SHOT_MIN_COS_SIM:
             continue
 
-        # (a) Reaches target goal mouth corridor.
-        in_goal_corridor = (
-            ((gx == L and end_ball.x >= L - _GOAL_CORRIDOR_X_M) or (gx == 0.0 and end_ball.x <= _GOAL_CORRIDOR_X_M))
-            and (goal_y - _GOAL_CORRIDOR_HALF_Y_M <= end_ball.y <= goal_y + _GOAL_CORRIDOR_HALF_Y_M)
-        )
-        if in_goal_corridor:
-            return True
+        # (a) Reaches target goal mouth corridor with trajectory projecting into the goal mouth.
+        if _is_in_goal_corridor(end_ball.x, end_ball.y, gx, config):
+            y_proj = start_ball.y + (dy_total / dx_total) * (gx - start_ball.x)
+            if goal_y - _GOAL_CORRIDOR_HALF_Y_M <= y_proj <= goal_y + _GOAL_CORRIDOR_HALF_Y_M:
+                return True
 
         # (b) Saved/caught by opposing goalkeeper inside target penalty area.
         if (
@@ -527,10 +587,13 @@ def _is_shot(
         ):
             return True
 
-        # (c) Flight velocity vector intersects target goal line within [28, 40] exiting near endline.
+        # (c) Active-speed flight velocity vector intersects target goal line within [28, 40] near endline.
         heading_to_goal = (vx > 1e-6) if gx == L else (vx < -1e-6)
         near_endline = abs(end_ball.x - gx) <= _SHOT_ENDLINE_PROXIMITY_M
-        if receiver is None and heading_to_goal and near_endline:
+        active_goalward_speed = (
+            np.isfinite(end_ball.speed_mps) and end_ball.speed_mps >= config.release_speed_mps
+        )
+        if receiver is None and active_goalward_speed and heading_to_goal and near_endline:
             y_at_goal = end_ball.y + vy * ((gx - end_ball.x) / vx)
             if goal_y - _GOAL_LINE_VECTOR_HALF_Y_M <= y_at_goal <= goal_y + _GOAL_LINE_VECTOR_HALF_Y_M:
                 return True
@@ -543,6 +606,7 @@ def _is_touchline_exit(
     prev_ball: _BallFrame,
     curr_ball: _BallFrame,
     config: PipelineConfig,
+    margin_m: float = 0.0,
 ) -> bool:
     travel = float(np.hypot(curr_ball.x - start_ball.x, curr_ball.y - start_ball.y))
     if travel < config.min_pass_distance_m:
@@ -550,12 +614,12 @@ def _is_touchline_exit(
     dy = curr_ball.y - prev_ball.y
     W = config.pitch.width_m
     exited_top = (
-        curr_ball.y <= _TOUCHLINE_EXIT_MARGIN_M
+        curr_ball.y <= margin_m
         and dy <= 0.0
         and (curr_ball.y < start_ball.y - 0.5 or curr_ball.y <= 0.0)
     )
     exited_bottom = (
-        curr_ball.y >= W - _TOUCHLINE_EXIT_MARGIN_M
+        curr_ball.y >= W - margin_m
         and dy >= 0.0
         and (curr_ball.y > start_ball.y + 0.5 or curr_ball.y >= W)
     )
@@ -688,6 +752,7 @@ def _walkback_gentle_release_start(
     poss: _PossessionState,
     ball_frames: list[_BallFrame],
     fps: float,
+    config: PipelineConfig,
 ) -> int:
     """Walk back through monotonic low-speed separation frames inside the current possession."""
     if len(poss.history) < 2:
@@ -697,9 +762,9 @@ def _walkback_gentle_release_start(
         prev_idx, prev_dist = poss.history[k - 1]
         curr_idx, curr_dist = poss.history[k]
         frame_step = ball_frames[curr_idx].frame_idx - ball_frames[prev_idx].frame_idx
-        if frame_step != 1:
+        if frame_step < 1 or (frame_step - 1) > config.max_flight_nan_frames:
             break
-        sep_speed = (curr_dist - prev_dist) * fps
+        sep_speed = (curr_dist - prev_dist) / (frame_step / fps)
         if sep_speed >= _SLOW_RELEASE_SEP_MPS:
             k -= 1
         else:
@@ -733,7 +798,7 @@ def extract_clip_events(
     config: PipelineConfig | None = None,
 ) -> pd.DataFrame:
     """Extract raw pass, shot, and dead-ball restart events from frame-level 2D pitch tracks."""
-    if isinstance(fps, bool) or not np.isfinite(fps) or float(fps) <= 0.0:
+    if isinstance(fps, (bool, np.bool_)) or not np.isfinite(fps) or float(fps) <= 0.0:
         raise ValueError(f"fps must be finite and > 0, got {fps!r}")
     fps_f = float(fps)
     cfg = config if config is not None else PipelineConfig()
@@ -859,7 +924,38 @@ def extract_clip_events(
             )
         )
 
-    def _process_flight_frame(idx: int) -> None:
+    def _split_deflected_reception(
+        active_flight: _FlightState,
+        idx: int,
+        receiver: tuple[int, int, str],
+        fallback_xy: tuple[float, float],
+        fallback_dist: float,
+    ) -> None:
+        nonlocal flight
+        active_flight.frames.pop()
+        contact_idx = idx - 1
+        contact_bf = active_flight.frames[-1]
+        tid, team_id, _ = receiver
+        contact_lookup = _lookup_player(
+            players_by_frame.get(contact_bf.frame_idx), tid, contact_bf.x, contact_bf.y
+        )
+        if contact_lookup is not None:
+            c_dist, c_px, c_py = contact_lookup
+        else:
+            c_dist, (c_px, c_py) = fallback_dist, fallback_xy
+        flight = None
+        _emit_flight(active_flight, receiver=receiver, ended_by_boundary=False)
+        _enter_possession(
+            track_id=tid,
+            team_id=team_id,
+            start_frame=active_flight.recv_start_frame,
+            ball_idx=contact_idx,
+            player_xy=(c_px, c_py),
+            dist=c_dist,
+        )
+
+    def _process_flight_frame(idx: int) -> bool:
+        """Process one ball frame during flight; return True iff ``idx`` must be re-processed under a new possessor."""
         nonlocal flight, poss
         assert flight is not None
         bf = ball_frames[idx]
@@ -869,11 +965,17 @@ def extract_clip_events(
         # Outage safety (Review Focus #5): never bridge > max_flight_nan_frames into a fake pass.
         if missing_frames > cfg.max_flight_nan_frames:
             if flight.frames:
-                _emit_flight(flight, receiver=None, ended_by_boundary=False)
+                start_bf = ball_frames[flight.start_ball_idx]
+                prev_end = flight.frames[-2] if len(flight.frames) >= 2 else start_bf
+                end_bf = flight.frames[-1]
+                ended_boundary = _is_touchline_exit(
+                    start_bf, prev_end, end_bf, cfg, margin_m=_TOUCHLINE_EXIT_MARGIN_M
+                ) or _is_endline_exit(start_bf, prev_end, end_bf, cfg)
+                _emit_flight(flight, receiver=None, ended_by_boundary=ended_boundary)
             flight = None
             _reset_candidate()
             _start_idle_frame(idx)
-            return
+            return False
 
         start_ball = ball_frames[flight.start_ball_idx]
         flight.frames.append(bf)
@@ -881,13 +983,24 @@ def extract_clip_events(
         if dist_from_start > flight.max_flight_dist:
             flight.max_flight_dist = dist_from_start
 
+        # True pitch-boundary exits take precedence over player reception near the line.
+        if _is_endline_exit(start_ball, prev_bf, bf, cfg) or _is_touchline_exit(
+            start_ball, prev_bf, bf, cfg, margin_m=0.0
+        ):
+            completed = flight
+            flight = None
+            _emit_flight(completed, receiver=None, ended_by_boundary=True)
+            _reset_candidate()
+            return False
+
+        ball_oob = _is_out_of_bounds(bf.x, bf.y, cfg.pitch.length_m, cfg.pitch.width_m)
         players = players_by_frame.get(bf.frame_idx)
 
         # Track whether the ball has cleared the passer's possession radius or been re-acquired.
         passer_lookup = _lookup_player(players, flight.passer_track_id, bf.x, bf.y)
         passer_sep_speed: float | None = None
         if passer_lookup is not None:
-            p_dist, p_x, p_y = passer_lookup
+            p_dist, _, _ = passer_lookup
             if p_dist > cfg.possession_radius_m:
                 flight.left_passer_radius = True
             if flight.last_passer_dist is not None and flight.last_passer_frame is not None:
@@ -900,23 +1013,27 @@ def extract_clip_events(
             if dist_from_start > cfg.possession_radius_m:
                 flight.left_passer_radius = True
 
-        nearest = _find_nearest_player(
-            players,
-            bf.x,
-            bf.y,
-            cfg.possession_radius_m,
-            prefer_track_id=flight.recv_cand[0] if flight.recv_cand is not None else None,
+        nearest = (
+            None
+            if ball_oob
+            else _find_nearest_player(
+                players,
+                bf.x,
+                bf.y,
+                cfg.possession_radius_m,
+                prefer_track_id=flight.recv_cand[0] if flight.recv_cand is not None else None,
+            )
         )
 
-        # Dribble / self re-acquisition by the same passer: cancel cleanly rather than emitting a bogus pass.
+        # Dribble / self re-acquisition by the same passer (including at sprint speed): cancel cleanly.
         if nearest is not None and nearest[0] == flight.passer_track_id:
             tid, team_id, _, dist, px, py = nearest
             reacquired = flight.left_passer_radius or (
-                (not np.isfinite(bf.speed_mps) or bf.speed_mps < cfg.release_speed_mps)
-                and (passer_sep_speed is not None and passer_sep_speed <= 0.0)
+                passer_sep_speed is not None
+                and passer_sep_speed <= 0.0
+                and dist <= cfg.possession_radius_m
             )
             if reacquired:
-                # If the ball already reached the goal mouth corridor before rebounding back, keep shot check.
                 if flight.max_flight_dist >= cfg.min_pass_distance_m and _is_shot(
                     start_ball, flight.frames, _compute_peak_speed(flight.frames), flight.passer_team_id, None, cfg
                 ):
@@ -930,9 +1047,9 @@ def extract_clip_events(
                     player_xy=(px, py),
                     dist=dist,
                 )
-                return
+                return False
 
-        # Reception tracking for any player other than the passer.
+        # Reception tracking for any in-bounds player other than the passer.
         if nearest is not None and nearest[0] != flight.passer_track_id:
             flight.stationary_unclaimed_frames = 0
             tid, team_id, etype, dist, px, py = nearest
@@ -956,24 +1073,32 @@ def extract_clip_events(
                 recv_sep = 0.0
 
             if flight.recv_count >= cfg.min_possession_frames:
-                peak_so_far = _compute_peak_speed(flight.frames)
-                stopped = (not np.isfinite(bf.speed_mps)) or (bf.speed_mps < cfg.restart_stationary_speed_mps)
+                local_speeds = [
+                    fr.speed_mps for fr in flight.frames[-3:-1] if np.isfinite(fr.speed_mps)
+                ]
+                local_ref_speed = max(local_speeds) if local_speeds else 0.0
+                stopped = (not np.isfinite(bf.speed_mps)) or (
+                    bf.speed_mps < cfg.restart_stationary_speed_mps
+                )
                 decelerated = (
-                    np.isfinite(bf.speed_mps)
-                    and peak_so_far > 1e-6
-                    and bf.speed_mps < 0.6 * peak_so_far
+                    dist <= _RECEPTION_DECEL_RADIUS_M
+                    and np.isfinite(bf.speed_mps)
+                    and local_ref_speed > 1e-6
+                    and bf.speed_mps < _RECEPTION_DECEL_RATIO * local_ref_speed
                 )
                 matched_pace = (
                     np.isfinite(bf.speed_mps)
                     and bf.speed_mps < cfg.release_speed_mps
-                    and recv_sep >= -0.5
+                    and abs(recv_sep) <= _RECEPTION_MATCHED_PACE_SEP_MPS
                 )
-                deflected = _step_direction_deflected(start_ball, flight.frames)
                 close_control = (
                     dist <= _RECEPTION_CLOSE_CONTROL_M
-                    and recv_sep <= 0.5 * cfg.release_speed_mps
+                    and abs(recv_sep) <= _RECEPTION_CLOSE_CONTROL_SEP_MPS
+                    and (not np.isfinite(bf.speed_mps) or bf.speed_mps < cfg.release_speed_mps)
                 )
-                if stopped or decelerated or matched_pace or deflected or close_control:
+                deflected = _step_direction_deflected(start_ball, flight.frames)
+
+                if stopped or decelerated or matched_pace or close_control:
                     completed = flight
                     flight = None
                     _emit_flight(
@@ -989,52 +1114,69 @@ def extract_clip_events(
                         player_xy=(px, py),
                         dist=dist,
                     )
-                    return
-        else:
-            flight.recv_cand = None
-            flight.recv_count = 0
+                    return False
 
-            # Endline exit (shot into goal / behind goal line, or overhit pass).
-            if _is_endline_exit(start_ball, prev_bf, bf, cfg):
-                completed = flight
-                flight = None
-                _emit_flight(completed, receiver=None, ended_by_boundary=True)
-                _reset_candidate()
-                return
+                if deflected and len(flight.frames) >= 2:
+                    _split_deflected_reception(
+                        active_flight=flight,
+                        idx=idx,
+                        receiver=(tid, team_id, etype),
+                        fallback_xy=(px, py),
+                        fallback_dist=dist,
+                    )
+                    return True
+            return False
 
-            # Touchline exit (pass_incomplete).
-            if _is_touchline_exit(start_ball, prev_bf, bf, cfg):
-                completed = flight
-                flight = None
-                _emit_flight(completed, receiver=None, ended_by_boundary=True)
-                _reset_candidate()
-                return
+        # Handle fast one-touch deflection whose post-contact frame jumps outside possession_radius_m.
+        if (
+            flight.recv_cand is not None
+            and flight.recv_count >= cfg.min_possession_frames
+            and len(flight.frames) >= 2
+            and flight.recv_last_frame == prev_bf.frame_idx
+            and _step_direction_deflected(start_ball, flight.frames)
+        ):
+            _split_deflected_reception(
+                active_flight=flight,
+                idx=idx,
+                receiver=flight.recv_cand,
+                fallback_xy=(prev_bf.x, prev_bf.y),
+                fallback_dist=flight.recv_last_dist,
+            )
+            return True
 
-            # Ball slows to a stop inside goal mouth corridor without teammate control -> shot.
-            if (
-                np.isfinite(bf.speed_mps)
-                and bf.speed_mps < _GOAL_MOUTH_STOP_SPEED_MPS
-                and _is_shot(
-                    start_ball, flight.frames, _compute_peak_speed(flight.frames), flight.passer_team_id, None, cfg
-                )
-            ):
+        flight.recv_cand = None
+        flight.recv_count = 0
+
+        # Ball slows to a stop inside a goal mouth corridor without teammate control -> shot.
+        in_any_goal_corridor = _is_in_goal_corridor(bf.x, bf.y, 0.0, cfg) or _is_in_goal_corridor(
+            bf.x, bf.y, cfg.pitch.length_m, cfg
+        )
+        if (
+            in_any_goal_corridor
+            and np.isfinite(bf.speed_mps)
+            and bf.speed_mps < _GOAL_MOUTH_STOP_SPEED_MPS
+            and _is_shot(
+                start_ball, flight.frames, _compute_peak_speed(flight.frames), flight.passer_team_id, None, cfg
+            )
+        ):
+            completed = flight
+            flight = None
+            _emit_flight(completed, receiver=None, ended_by_boundary=False)
+            _reset_candidate()
+            return False
+
+        # Dead loose ball stationary in open space -> terminate cleanly as unresolved.
+        if np.isfinite(bf.speed_mps) and bf.speed_mps < cfg.restart_stationary_speed_mps:
+            flight.stationary_unclaimed_frames += 1
+            if flight.stationary_unclaimed_frames >= max(cfg.min_possession_frames * 2, 10):
                 completed = flight
                 flight = None
                 _emit_flight(completed, receiver=None, ended_by_boundary=False)
                 _reset_candidate()
-                return
-
-            # Dead loose ball stationary in open space -> terminate cleanly as unresolved.
-            if np.isfinite(bf.speed_mps) and bf.speed_mps < cfg.restart_stationary_speed_mps:
-                flight.stationary_unclaimed_frames += 1
-                if flight.stationary_unclaimed_frames >= max(cfg.min_possession_frames * 2, 10):
-                    completed = flight
-                    flight = None
-                    _emit_flight(completed, receiver=None, ended_by_boundary=False)
-                    _reset_candidate()
-                    return
-            else:
-                flight.stationary_unclaimed_frames = 0
+                return False
+        else:
+            flight.stationary_unclaimed_frames = 0
+        return False
 
     def _begin_flight(
         current_poss: _PossessionState,
@@ -1046,7 +1188,7 @@ def extract_clip_events(
         start_ball_idx = (
             current_poss.last_ball_idx
             if fast_release
-            else _walkback_gentle_release_start(current_poss, ball_frames, fps_f)
+            else _walkback_gentle_release_start(current_poss, ball_frames, fps_f, cfg)
         )
         pre_flight_frames = list(ball_frames[start_ball_idx + 1 : idx])
         start_bf = ball_frames[start_ball_idx]
@@ -1065,13 +1207,18 @@ def extract_clip_events(
             last_passer_frame=prev_bf.frame_idx,
         )
 
-    for idx, bf in enumerate(ball_frames):
+    idx = 0
+    while idx < len(ball_frames):
+        bf = ball_frames[idx]
         if flight is not None:
-            _process_flight_frame(idx)
+            reprocess = _process_flight_frame(idx)
+            if not reprocess:
+                idx += 1
             continue
 
         if poss is None:
             _start_idle_frame(idx)
+            idx += 1
             continue
 
         # Currently in confirmed POSSESSION.
@@ -1082,6 +1229,7 @@ def extract_clip_events(
             poss = None
             _reset_candidate()
             _start_idle_frame(idx)
+            idx += 1
             continue
 
         players = players_by_frame.get(bf.frame_idx)
@@ -1102,7 +1250,6 @@ def extract_clip_events(
             if fast_release or radius_release:
                 flight = _begin_flight(poss, idx, prev_bf, fast_release, radius_release)
                 poss = None
-                _process_flight_frame(idx)
                 continue
 
             # Still within possession_radius_m and not releasing: check for close-quarters tackle/handoff.
@@ -1155,7 +1302,6 @@ def extract_clip_events(
             if fast_release or radius_release:
                 flight = _begin_flight(poss, idx, prev_bf, fast_release, radius_release)
                 poss = None
-                _process_flight_frame(idx)
                 continue
 
             poss.missing_player_frames += 1
@@ -1167,18 +1313,26 @@ def extract_clip_events(
                 poss.last_ball_idx = idx
                 poss.last_dist = dist_from_last
                 poss.history.append((idx, dist_from_last))
+        idx += 1
 
     # Flush any flight still active at clip end.
     if flight is not None and flight.frames:
+        start_bf = ball_frames[flight.start_ball_idx]
+        prev_end = flight.frames[-2] if len(flight.frames) >= 2 else start_bf
         end_ball = flight.frames[-1]
         trailing_outage = (clip_last_frame - end_ball.frame_idx) > cfg.max_flight_nan_frames
+        end_oob = _is_out_of_bounds(end_ball.x, end_ball.y, cfg.pitch.length_m, cfg.pitch.width_m)
         players_end = players_by_frame.get(end_ball.frame_idx)
-        nearest_end = _find_nearest_player(
-            players_end,
-            end_ball.x,
-            end_ball.y,
-            cfg.possession_radius_m,
-            prefer_track_id=flight.recv_cand[0] if flight.recv_cand is not None else None,
+        nearest_end = (
+            None
+            if end_oob
+            else _find_nearest_player(
+                players_end,
+                end_ball.x,
+                end_ball.y,
+                cfg.possession_radius_m,
+                prefer_track_id=flight.recv_cand[0] if flight.recv_cand is not None else None,
+            )
         )
         # Ignore incomplete short dribble still at the passer's feet at clip end.
         if (
@@ -1190,17 +1344,35 @@ def extract_clip_events(
             flight = None
         else:
             receiver_end: tuple[int, int, str] | None = None
-            if nearest_end is not None and nearest_end[0] != flight.passer_track_id:
+            ball_controlled = (not np.isfinite(end_ball.speed_mps)) or (
+                end_ball.speed_mps < cfg.release_speed_mps
+            )
+            if (
+                not trailing_outage
+                and ball_controlled
+                and nearest_end is not None
+                and nearest_end[0] != flight.passer_track_id
+            ):
                 tid, team_id, etype, dist, _, _ = nearest_end
-                if flight.recv_count >= cfg.min_possession_frames or (
-                    not trailing_outage
-                    and (
-                        dist <= _RECEPTION_CLOSE_CONTROL_M
-                        or (not np.isfinite(end_ball.speed_mps) or end_ball.speed_mps < cfg.release_speed_mps)
+                if (
+                    flight.recv_count >= cfg.min_possession_frames
+                    or dist <= _RECEPTION_CLOSE_CONTROL_M
+                    or (
+                        not np.isfinite(end_ball.speed_mps)
+                        or end_ball.speed_mps < cfg.restart_stationary_speed_mps
                     )
                 ):
                     receiver_end = (tid, team_id, etype)
-            _emit_flight(flight, receiver=receiver_end, ended_by_boundary=False)
+            ended_boundary = (
+                receiver_end is None
+                and (
+                    _is_touchline_exit(
+                        start_bf, prev_end, end_ball, cfg, margin_m=_TOUCHLINE_EXIT_MARGIN_M
+                    )
+                    or _is_endline_exit(start_bf, prev_end, end_ball, cfg)
+                )
+            )
+            _emit_flight(flight, receiver=receiver_end, ended_by_boundary=ended_boundary)
 
     if not events:
         return _empty_events_df()
