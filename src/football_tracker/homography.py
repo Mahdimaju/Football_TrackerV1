@@ -12,6 +12,16 @@ _MIN_MINOR_SPREAD = 1e-3
 _MIN_JACOBIAN_DET = 1e-8
 _MAX_JACOBIAN_DET = 1e2
 _MIN_W_ABS = 1e-6
+_SMOOTHER_REF_POINTS = np.array(
+    [
+        (52.5, 34.0),
+        (26.25, 17.0),
+        (78.75, 17.0),
+        (26.25, 51.0),
+        (78.75, 51.0),
+    ],
+    dtype=np.float64,
+)
 
 
 @dataclass(frozen=True)
@@ -99,10 +109,13 @@ def estimate_homography(
 
     ransac_thresh_m = min(5.0, max(float(max_reproj_error_m) * 1.5, 2.0))
     matrix, inlier_mask = cv2.findHomography(src, dst, cv2.RANSAC, ransac_thresh_m)
-    if matrix is None or not np.all(np.isfinite(matrix)) or abs(matrix[2, 2]) < 1e-12:
+    if matrix is None or not np.all(np.isfinite(matrix)):
         return HomographyResult(None, False, num_kpts, float("inf"), "homography_failed")
 
-    matrix = (matrix / matrix[2, 2]).astype(np.float64)
+    norm = float(np.linalg.norm(matrix))
+    if not np.isfinite(norm) or norm < 1e-12:
+        return HomographyResult(None, False, num_kpts, float("inf"), "homography_failed")
+    matrix = (matrix / norm).astype(np.float64)
 
     if inlier_mask is not None:
         inliers = inlier_mask.ravel().astype(bool)
@@ -110,9 +123,9 @@ def estimate_homography(
             return HomographyResult(None, False, num_kpts, float("inf"), "too_few_inliers")
         if not (_has_sufficient_2d_spread(src[inliers]) and _has_sufficient_2d_spread(dst[inliers])):
             return HomographyResult(None, False, num_kpts, float("inf"), "collinear_inliers")
-        eval_src = src[inliers]
     else:
-        eval_src = src
+        inliers = np.ones(len(src), dtype=bool)
+    eval_src = src[inliers]
 
     det_h = float(np.linalg.det(matrix))
     if not np.isfinite(det_h) or abs(det_h) < 1e-18:
@@ -126,6 +139,9 @@ def estimate_homography(
         or float(np.min(w_vals) * np.max(w_vals)) <= 0.0
     ):
         return HomographyResult(None, False, num_kpts, float("inf"), "horizon_crossing")
+
+    if float(np.median(w_vals)) < 0.0:
+        matrix = -matrix
 
     # Verify positive orientation Jacobian (non-inverted, non-exploding) at centroid and pitch center.
     u_mean, v_mean = float(eval_src[:, 0].mean()), float(eval_src[:, 1].mean())
@@ -152,10 +168,11 @@ def estimate_homography(
         return HomographyResult(None, False, num_kpts, float("inf"), "exploding_homography")
 
     pred_m, valid_proj = _apply_homography(src, matrix)
-    if not np.all(valid_proj):
+    if not np.all(valid_proj[inliers]):
         return HomographyResult(None, False, num_kpts, float("inf"), "invalid_projection")
 
-    errors_m = np.linalg.norm(pred_m - dst, axis=1)
+    errors_m = np.full(len(src), float("inf"), dtype=np.float64)
+    errors_m[valid_proj] = np.linalg.norm(pred_m[valid_proj] - dst[valid_proj], axis=1)
     reproj_error_m = float(np.median(errors_m))
     if not np.isfinite(reproj_error_m) or reproj_error_m > max_reproj_error_m:
         return HomographyResult(None, False, num_kpts, reproj_error_m, "high_reproj_error")
@@ -200,16 +217,45 @@ def project_points(
     return points_m, in_bounds
 
 
-class HomographySmoother:
-    """EMA smoother for normalized homographies with bounded outage hold."""
+def _is_valid_blended_homography(matrix: np.ndarray) -> bool:
+    norm = float(np.linalg.norm(matrix))
+    if not np.isfinite(norm) or norm < 1e-12:
+        return False
+    unit = matrix / norm
+    det_h = float(np.linalg.det(unit))
+    if not np.isfinite(det_h) or abs(det_h) < 1e-18:
+        return False
+    try:
+        unit_inv = np.linalg.inv(unit)
+    except np.linalg.LinAlgError:
+        return False
+    center_hom = unit_inv @ np.array([52.5, 34.0, 1.0], dtype=np.float64)
+    if not np.all(np.isfinite(center_hom)) or abs(center_hom[2]) < 1e-9:
+        return False
+    u_c = float(center_hom[0] / center_hom[2])
+    v_c = float(center_hom[1] / center_hom[2])
+    det_j = _jacobian_det(unit, u_c, v_c)
+    return bool(np.isfinite(det_j) and det_j > 0.0)
 
-    def __init__(self, alpha: float = 0.25, max_hold_frames: int = 12) -> None:
+
+class HomographySmoother:
+    """EMA smoother for Frobenius-normalized homographies with jump reset and outage hold."""
+
+    def __init__(
+        self,
+        alpha: float = 0.25,
+        max_hold_frames: int = 12,
+        max_jump_m: float = 15.0,
+    ) -> None:
         if not (0.0 < alpha <= 1.0):
             raise ValueError(f"alpha must be in (0, 1], got {alpha}")
         if max_hold_frames < 0:
             raise ValueError(f"max_hold_frames must be >= 0, got {max_hold_frames}")
+        if max_jump_m <= 0.0:
+            raise ValueError(f"max_jump_m must be > 0, got {max_jump_m}")
         self.alpha = float(alpha)
         self.max_hold_frames = int(max_hold_frames)
+        self.max_jump_m = float(max_jump_m)
         self._smoothed_matrix: np.ndarray | None = None
         self._last_reproj_error_m: float = float("inf")
         self._missed_frames: int = 0
@@ -219,21 +265,48 @@ class HomographySmoother:
         self._last_reproj_error_m = float("inf")
         self._missed_frames = 0
 
+    def _exceeds_jump_threshold(self, current: np.ndarray, previous: np.ndarray) -> bool:
+        try:
+            prev_inv = np.linalg.inv(previous)
+        except np.linalg.LinAlgError:
+            return True
+        transfer = current @ prev_inv
+        ones = np.ones((len(_SMOOTHER_REF_POINTS), 1), dtype=np.float64)
+        hom = np.hstack([_SMOOTHER_REF_POINTS, ones]) @ transfer.T
+        w = hom[:, 2]
+        if (
+            not np.all(np.isfinite(hom))
+            or np.any(np.abs(w) < 1e-9)
+            or float(np.min(w) * np.max(w)) <= 0.0
+        ):
+            return True
+        mapped = hom[:, :2] / w[:, None]
+        displacements = np.linalg.norm(mapped - _SMOOTHER_REF_POINTS, axis=1)
+        return bool(float(np.median(displacements)) > self.max_jump_m)
+
     def update(self, result: HomographyResult) -> HomographyResult:
         if result.valid and result.matrix is not None:
             current = np.asarray(result.matrix, dtype=np.float64)
-            if abs(current[2, 2]) < 1e-12 or not np.all(np.isfinite(current)):
-                return self._handle_invalid(result)
-            current = current / current[2, 2]
+            if current.shape != (3, 3) or not np.all(np.isfinite(current)):
+                return self._handle_invalid(result, reason_override="invalid_matrix")
+            norm = float(np.linalg.norm(current))
+            if not np.isfinite(norm) or norm < 1e-12:
+                return self._handle_invalid(result, reason_override="invalid_matrix")
+            current = current / norm
 
             if self._smoothed_matrix is None:
                 self._smoothed_matrix = current.copy()
             else:
-                blended = self.alpha * current + (1.0 - self.alpha) * self._smoothed_matrix
-                if abs(blended[2, 2]) < 1e-12 or abs(np.linalg.det(blended)) < 1e-18:
+                if float(np.sum(current * self._smoothed_matrix)) < 0.0:
+                    current = -current
+                if self._exceeds_jump_threshold(current, self._smoothed_matrix):
                     self._smoothed_matrix = current.copy()
                 else:
-                    self._smoothed_matrix = blended / blended[2, 2]
+                    blended = self.alpha * current + (1.0 - self.alpha) * self._smoothed_matrix
+                    if _is_valid_blended_homography(blended):
+                        self._smoothed_matrix = blended / float(np.linalg.norm(blended))
+                    else:
+                        self._smoothed_matrix = current.copy()
 
             self._missed_frames = 0
             self._last_reproj_error_m = result.reproj_error_m
@@ -247,7 +320,11 @@ class HomographySmoother:
 
         return self._handle_invalid(result)
 
-    def _handle_invalid(self, result: HomographyResult) -> HomographyResult:
+    def _handle_invalid(
+        self,
+        result: HomographyResult,
+        reason_override: str | None = None,
+    ) -> HomographyResult:
         self._missed_frames += 1
         if self._smoothed_matrix is not None and self._missed_frames <= self.max_hold_frames:
             return HomographyResult(
@@ -263,5 +340,5 @@ class HomographySmoother:
             valid=False,
             num_keypoints=result.num_keypoints,
             reproj_error_m=result.reproj_error_m,
-            reason=result.reason or "hold_expired",
+            reason=reason_override or result.reason or "hold_expired",
         )

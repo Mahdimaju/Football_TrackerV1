@@ -135,6 +135,7 @@ class PipelineConfig:
     homography_margin_m: float = 5.0
     homography_smooth_alpha: float = 0.25
     homography_max_hold_frames: int = 12
+    homography_max_jump_m: float = 15.0
 
     # Ball trajectory cleanup
     ball_max_speed_mps: float = 40.0

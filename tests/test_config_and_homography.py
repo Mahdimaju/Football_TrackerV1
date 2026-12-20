@@ -81,6 +81,7 @@ def test_starter_assets_include_three_weights_and_starter_clips():
     assert cfg.goalkeeper_class_id == 1
     assert cfg.player_class_id == 2
     assert cfg.referee_class_id == 3
+    assert cfg.homography_max_jump_m == 15.0
     assert cfg.weights_dir == Path("/tmp/ft/weights")
     assert cfg.input_clips_dir == Path("/tmp/ft/input_clips")
     assert cfg.outputs_dir == Path("/tmp/ft/outputs")
@@ -242,5 +243,130 @@ def test_homography_smoother_blends_consecutive_valid_frames():
     out2 = smoother.update(r2)
     assert out1.matrix is not None and out2.matrix is not None
     expected = 0.5 * r1.matrix + 0.5 * r2.matrix
-    expected = expected / expected[2, 2]
+    expected = expected / np.linalg.norm(expected)
     assert np.allclose(out2.matrix, expected, atol=1e-6)
+
+
+def _broadcast_tilt_homography(v_horizon: float) -> np.ndarray:
+    """Return pixel-to-pitch homography with horizontal vanishing line at v = v_horizon."""
+    c = 0.002
+    return np.array(
+        [
+            [0.15, 52.5 * c, -0.15 * 640.0 - 52.5 * c * v_horizon],
+            [0.0, 90.0 * c, -30.0 - 90.0 * c * v_horizon],
+            [0.0, c, -c * v_horizon],
+        ],
+        dtype=np.float64,
+    )
+
+
+def test_homography_handles_smooth_tilt_crossing_zero_horizon_and_sign_flipped_input():
+    pitch = PitchGeometry()
+    verts = pitch.vertices()
+    smoother = HomographySmoother(alpha=0.5, max_hold_frames=2)
+
+    # Smooth tilt sweeps vanishing line across v_horizon = 0 (-3 -> 0 -> +1), where H[2, 2] hits 0
+    for v_h in (-3.0, 0.0, 1.0):
+        H_px2m = _broadcast_tilt_homography(v_h)
+        H_m2px = np.linalg.inv(H_px2m)
+        hom = np.hstack([verts, np.ones((32, 1))]) @ H_m2px.T
+        px = hom[:, :2] / hom[:, 2:3]
+
+        res = estimate_homography(px, pitch)
+        assert res.valid is True, f"Failed at v_horizon={v_h}: {res.reason}"
+        assert res.matrix is not None
+        assert np.isclose(np.linalg.norm(res.matrix), 1.0, atol=1e-6)
+
+        smoothed = smoother.update(res)
+        assert smoothed.valid is True
+        assert smoothed.matrix is not None
+        assert np.isclose(np.linalg.norm(smoothed.matrix), 1.0, atol=1e-6)
+        proj, in_bounds = project_points(px[[0, 13, 29]], smoothed.matrix, pitch)
+        assert np.all(in_bounds)
+        assert np.allclose(proj, verts[[0, 13, 29]], atol=1.0)
+
+    # Equivalent sign-flipped -H input produces identical projections in HomographySmoother
+    H_a = _broadcast_tilt_homography(-2.0)
+    H_b = _broadcast_tilt_homography(-1.0)
+    H_a_px = np.linalg.inv(H_a)
+    px_probe = (np.hstack([verts[:4], np.ones((4, 1))]) @ H_a_px.T)
+    px_probe = px_probe[:, :2] / px_probe[:, 2:3]
+
+    s_pos = HomographySmoother(alpha=0.4, max_hold_frames=2)
+    s_neg = HomographySmoother(alpha=0.4, max_hold_frames=2)
+    r_a = HomographyResult(H_a, True, 32, 0.0, "ok")
+    r_b = HomographyResult(H_b, True, 32, 0.0, "ok")
+    r_b_neg = HomographyResult(-H_b, True, 32, 0.0, "ok")
+
+    s_pos.update(r_a)
+    out_pos = s_pos.update(r_b)
+    s_neg.update(r_a)
+    out_neg = s_neg.update(r_b_neg)
+    assert out_pos.matrix is not None and out_neg.matrix is not None
+    p_pos, _ = project_points(px_probe, out_pos.matrix, pitch)
+    p_neg, _ = project_points(px_probe, out_neg.matrix, pitch)
+    assert np.allclose(p_pos, p_neg, atol=1e-6)
+
+
+def test_homography_smoother_snaps_on_camera_cut_and_rejects_invalid_matrix():
+    pitch = PitchGeometry()
+    verts = pitch.vertices()
+    px1 = np.column_stack([100.0 + verts[:, 0] * 10.0, 50.0 + verts[:, 1] * 8.0])
+    # Small 2m pan -> blended smoothly
+    px_pan = np.column_stack([120.0 + verts[:, 0] * 10.0, 50.0 + verts[:, 1] * 8.0])
+    # Sudden 30m jump (camera cut) -> snaps immediately to new pose
+    px_cut = np.column_stack([400.0 + verts[:, 0] * 10.0, 50.0 + verts[:, 1] * 8.0])
+
+    r1 = estimate_homography(px1, pitch)
+    r_pan = estimate_homography(px_pan, pitch)
+    r_cut = estimate_homography(px_cut, pitch)
+    assert r1.matrix is not None and r_pan.matrix is not None and r_cut.matrix is not None
+
+    smoother = HomographySmoother(alpha=0.25, max_hold_frames=2, max_jump_m=15.0)
+    smoother.update(r1)
+    blended_pan = smoother.update(r_pan)
+    assert blended_pan.matrix is not None
+    assert not np.allclose(blended_pan.matrix, r_pan.matrix, atol=1e-4)
+
+    snapped = smoother.update(r_cut)
+    assert snapped.valid is True and snapped.matrix is not None
+    p_snap, _ = project_points(px_cut[:5], snapped.matrix, pitch)
+    assert np.allclose(p_snap, verts[:5], atol=0.1)
+
+    # Degenerate or wrong-shape matrix with valid=True yields reason="invalid_matrix"
+    fresh = HomographySmoother(alpha=0.5, max_hold_frames=0)
+    bad_shape = HomographyResult(np.eye(2), True, 10, 0.1, "ok")
+    out_bad = fresh.update(bad_shape)
+    assert out_bad.valid is False
+    assert out_bad.matrix is None
+    assert out_bad.reason == "invalid_matrix"
+
+
+def test_homography_accepts_clean_fit_with_lone_outlier_on_vanishing_line():
+    pitch = PitchGeometry()
+    verts = pitch.vertices()
+    # Vanishing line at v = 50.0 while all true pitch keypoints lie well below (v > 200)
+    H_px2m = _broadcast_tilt_homography(50.0)
+    H_m2px = np.linalg.inv(H_px2m)
+    hom = np.hstack([verts, np.ones((32, 1))]) @ H_m2px.T
+    px = hom[:, :2] / hom[:, 2:3]
+
+    # Compute exact vanishing-line pixel from the 31-inlier fit so |w| < 1e-12 on the outlier
+    px_31 = px.copy()
+    px_31[31] = [0.0, 0.0]
+    clean_res = estimate_homography(px_31, pitch)
+    assert clean_res.valid and clean_res.matrix is not None
+    H_fit = clean_res.matrix
+    u_out = 640.0
+    v_out = -(H_fit[2, 0] * u_out + H_fit[2, 2]) / H_fit[2, 1]
+
+    px_with_outlier = px.copy()
+    px_with_outlier[31] = [u_out, v_out]
+
+    res = estimate_homography(px_with_outlier, pitch)
+    assert res.valid is True, f"Expected valid fit despite vanishing-line outlier, got {res.reason}"
+    assert res.matrix is not None
+    assert res.reproj_error_m < 0.1
+    proj, in_bounds = project_points(px[:5], res.matrix, pitch)
+    assert np.all(in_bounds)
+    assert np.allclose(proj, verts[:5], atol=0.1)
